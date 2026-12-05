@@ -1,4 +1,5 @@
 import { requestSecureEmailCode, confirmSecureEmailCode, revokeSecureSession } from '../services/secureEmailSession.service';
+import { isGoogleServerSession, restoreGoogleServerSession, logoutGoogleServerSession, googleRestoreSuppressed, setGoogleRestoreSuppressed, type GoogleServerSession } from '../services/googleSession.service';
 import { setStorageAccessToken } from '../services/storageSession.service';
 import React, { createContext, useState, useEffect, useCallback, ReactNode, useRef } from 'react';
 import { AppData, Entity, User } from '../types/app.models';
@@ -54,6 +55,8 @@ interface AuthState {
   appData: AppData | null;
   token: string | null;
   apiAccessToken: string | null;
+  googleSessionExpiresAt?: number;
+  driveAccessExpiresAt?: number;
   localAccountId: string | null;
   status: AuthStatus;
   gsiUser: { name: string, email: string } | null;
@@ -170,8 +173,6 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   const [isConfigured] = useState(() => {
     return Boolean(getGoogleClientId());
   });
-  const [tokenClient, setTokenClient] = useState<any>(null);
-  const tokenClientRef = useRef<any>(null);
   const [savingStatus, setSavingStatus] = useState<SavingStatus>('idle');
   const [lastKnownGoogleUser, setLastKnownGoogleUser] = useState<{
     name: string;
@@ -195,9 +196,9 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     }
   });
   const initialDataLoaded = useRef(false);
+  const googleAttemptRef = useRef(0);
+  const googleCallbackPendingRef = useRef(false);
   const googleScriptPromiseRef = useRef<Promise<void> | null>(null);
-  const googleClientsInitializedRef = useRef(false);
-  const needsDriveCatchUpRef = useRef(false);
   const clearflowLedgerDepositSyncRef = useRef(false);
   const GOOGLE_DRIVE_SCOPE =
     'openid email profile https://www.googleapis.com/auth/drive.appdata https://www.googleapis.com/auth/drive.file';
@@ -333,50 +334,45 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     []
   );
   
-  const hydrateGoogleAccessSession = useCallback(async (
+  const hydrateGoogleAccessSession = useCallback((
     accessToken: string,
-    providedProfile?: { name?: string; email?: string | null }
+    session: GoogleServerSession,
+    driveExpiresIn: number | null | undefined,
+    profile?: { name?: string; email?: string | null }
   ) => {
-    const profile =
-      providedProfile?.email
-        ? providedProfile
-        : await (async () => {
-            const profileResponse = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
-              headers: {
-                Authorization: `Bearer ${accessToken}`,
-              },
-            });
-
-            if (!profileResponse.ok) {
-              throw new Error('Google profile lookup failed after authorization.');
-            }
-
-            return profileResponse.json();
-          })();
-
-    setStorageAccessToken(accessToken, `google:${profile.email.trim().toLowerCase()}`);
-    userDataService.setActiveUserEmail(profile.email);
+    const email = session.user.email.trim().toLowerCase();
+    const accountId = buildGoogleDurableAccountId(email)!;
+    setStorageAccessToken(session.token, accountId);
+    setGoogleRestoreSuppressed(false);
+    userDataService.setActiveUserEmail(email);
+    initialDataLoaded.current = false;
     const provisionalUser: User = {
-      id: crypto.randomUUID(),
-      name: profile.name || profile.email,
-      email: profile.email,
+      id: accountId,
+      name: profile?.name || email,
+      email,
       isVerified: false,
       primaryContactType: 'google',
     };
 
     setState((current) => ({
       ...current,
-      token: current.token || 'google-oauth-token',
+      token: session.token,
+      googleSessionExpiresAt: Date.now() + session.expiresIn * 1000,
       apiAccessToken: accessToken,
+      driveAccessExpiresAt: Date.now() + (typeof driveExpiresIn === 'number' && driveExpiresIn > 0 ? driveExpiresIn : 3600) * 1000,
+      localAccountId: accountId,
       status: 'pending-drive-check',
-      gsiUser: { name: provisionalUser.name, email: provisionalUser.email || '' },
-      appData: current.appData || { user: provisionalUser, entities: [] },
+      gsiUser: { name: provisionalUser.name, email },
+      // Never reuse the previous identity's provisional or workspace data.
+      appData: { user: provisionalUser, entities: [] },
     }));
   }, []);
 
   const exchangeGoogleAuthorizationCode = useCallback(async (code: string) => {
     const response = await fetch(`${getApiBaseUrl()}/api/auth/google/exchange`, {
       method: 'POST',
+      credentials: 'include',
+      cache: 'no-store',
       headers: {
         'Content-Type': 'application/json',
         'X-Requested-With': 'XMLHttpRequest',
@@ -395,7 +391,7 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       );
     }
 
-    if (!payload.session?.token || !payload.session?.user?.email ||
+    if (!isGoogleServerSession(payload.session) ||
         payload.session.user.email.trim().toLowerCase() !== payload.profile?.email?.trim().toLowerCase()) {
       throw new Error('Server did not establish a verified Google session.');
     }
@@ -412,75 +408,56 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         email?: string;
         name?: string;
       };
-      session: { token: string; expiresIn: number; user: { id: string; email: string; role: string } };
+      session: GoogleServerSession;
     };
   }, []);
 
   const handleAuthorizationCodeResponse = useCallback((response: any) => {
+    if (!googleCallbackPendingRef.current) return;
+    googleCallbackPendingRef.current = false;
+    const attempt = googleAttemptRef.current;
+    const fail = () => {
+      if (attempt !== googleAttemptRef.current) return;
+      setStorageAccessToken(null);
+      setState((current) => ({
+        ...current, status: 'unauthenticated', gsiUser: null, token: null,
+        apiAccessToken: null, localAccountId: null, appData: null,
+        googleSessionExpiresAt: undefined, pendingGoogleMode: null,
+        authMessage: 'Google authorization failed. Please reconnect your Google account.',
+      }));
+    };
     if (response.error || !response.code) {
-        console.error('OAuth Error:', response.error || 'Missing authorization code.');
-        setState((current) => {
-          if (
-            (current.status === 'pending-gsi' || current.status === 'pending-drive-check') &&
-            current.appData?.user
-          ) {
-            const nextStatus = canBypassProfileSetupForGoogleIdentity(
-              current.gsiUser || {
-                email: current.appData.user.email,
-                name: current.appData.user.name,
-              },
-              current.appData
-            )
-              ? 'authenticated'
-              : 'pending-profile-setup';
-            return {
-              ...current,
-              status: nextStatus,
-              gsiUser: null,
-            };
-          }
-
-          return {
-            ...current,
-            status: 'unauthenticated',
-            gsiUser: null,
-            token: null,
-            apiAccessToken: null,
-            appData: null,
-          };
-        });
-        return;
+      fail();
+      return;
     }
 
-    needsDriveCatchUpRef.current = true;
     void exchangeGoogleAuthorizationCode(response.code)
       .then(async (payload) => {
         const verification = await fetch(`${getApiBaseUrl()}/api/auth/session/me`, {
-          headers: { Authorization: `Bearer ${payload.session.token}` },
+          headers: { Authorization: `Bearer ${payload.session.token}` }, cache: 'no-store',
         });
-        if (!verification.ok) throw new Error('Backend Google session verification failed.');
-        await hydrateGoogleAccessSession(payload.auth.accessToken, payload.profile);
+        const result = await verification.json();
+        if (!verification.ok || !result.success || result.user?.id !== payload.session.user.id ||
+            result.user.email?.trim().toLowerCase() !== payload.session.user.email.trim().toLowerCase()) {
+          throw new Error('Backend Google session verification failed.');
+        }
+        if (attempt !== googleAttemptRef.current) {
+          // A cancelled callback must not reopen the workspace.
+          await revokeSecureSession(payload.session.token);
+          return;
+        }
+        hydrateGoogleAccessSession(payload.auth.accessToken, payload.session, payload.auth.expiresIn, payload.profile);
       })
-      .catch((error) => {
-        console.error('OAuth profile hydration failed:', error);
-        setStorageAccessToken(null);
-        setState((current) => ({
-          ...current,
-          status: 'unauthenticated',
-          gsiUser: null,
-          token: null,
-          apiAccessToken: null,
-          authMessage: 'Google authorization failed. Please reconnect your Google account.',
-        }));
-      });
-  }, [canBypassProfileSetupForGoogleIdentity, exchangeGoogleAuthorizationCode, hydrateGoogleAccessSession]);
+      .catch(fail);
+  }, [exchangeGoogleAuthorizationCode, hydrateGoogleAccessSession]);
 
-  const debouncedSave = useCallback(debounce(async (token: string, data: AppData) => {
-    if (!token || !data) return;
+  const debouncedSave = useCallback(debounce(async (token: string, data: AppData, attempt: number) => {
+    if (!token || !data || attempt !== googleAttemptRef.current) return;
     try {
       const googleDurableAccountId = buildGoogleDurableAccountId(data.user.email);
       if (!googleDurableAccountId) throw new Error('Verified account identifier required for workspace storage.');
       await saveAccountAppData(googleDurableAccountId, data);
+      if (attempt !== googleAttemptRef.current) return;
       await userDataService.saveUserData(token, data);
       setSavingStatus('saved');
       setTimeout(() => setSavingStatus('idle'), 2500); // Show 'saved' for 2.5s
@@ -509,12 +486,12 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     // If conditions pass, it means a user has made a change.
     setSavingStatus('saving');
     if (state.apiAccessToken) {
-      debouncedSave(state.apiAccessToken, state.appData);
+      debouncedSave(state.apiAccessToken, state.appData, googleAttemptRef.current);
     }
 
     if (state.localAccountId && !state.apiAccessToken) {
       try {
-        saveLocalAuthAppData(state.localAccountId, state.appData);
+        if (state.localAccountId.startsWith('local:')) saveLocalAuthAppData(state.localAccountId, state.appData);
         void saveAccountAppData(state.localAccountId, state.appData)
           .then(() => {
             setSavingStatus('saved');
@@ -531,40 +508,6 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     }
 
   }, [state.appData, state.apiAccessToken, state.localAccountId, state.status, debouncedSave]);
-
-  useEffect(() => {
-    if (
-      !state.apiAccessToken ||
-      !state.appData ||
-      !needsDriveCatchUpRef.current ||
-      state.status === 'pending-gsi' ||
-      state.status === 'pending-drive-check'
-    ) {
-      return;
-    }
-
-    needsDriveCatchUpRef.current = false;
-    setSavingStatus('saving');
-
-    void userDataService
-      .saveUserData(state.apiAccessToken, state.appData)
-      .then(() => {
-        const googleDurableAccountId = buildGoogleDurableAccountId(state.appData?.user.email);
-        if (googleDurableAccountId && state.appData) {
-          void saveAccountAppData(googleDurableAccountId, state.appData).catch((error) => {
-            console.warn('Failed to mirror Google Drive catch-up to durable storage.', error);
-          });
-        }
-        initialDataLoaded.current = true;
-        setSavingStatus('saved');
-        window.setTimeout(() => setSavingStatus('idle'), 2500);
-      })
-      .catch((error) => {
-        console.warn('Failed to catch up Google Drive workspace sync.', error);
-        needsDriveCatchUpRef.current = true;
-        setSavingStatus('error');
-      });
-  }, [state.apiAccessToken, state.appData, state.status]);
 
   useEffect(() => {
     if (
@@ -730,234 +673,71 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   ]);
 
   useEffect(() => {
-    const mergeGoogleIdentity = (appData: AppData, googleIdentity: { name: string; email: string }) => ({
-      ...appData,
-      user: {
-        ...appData.user,
-        name: appData.user.name || googleIdentity.name,
-        email: googleIdentity.email,
-        primaryContactType: 'google' as const,
-      },
-    });
+    if (state.status !== 'pending-drive-check' || !state.apiAccessToken || !state.gsiUser ||
+        !state.token?.startsWith('cfg_')) return;
+    const identity = state.gsiUser;
+    const accountId = buildGoogleDurableAccountId(identity.email)!;
+    const sessionToken = state.token;
+    const driveToken = state.apiAccessToken;
+    const attempt = googleAttemptRef.current;
+    let cancelled = false;
+    const active = () => !cancelled && attempt === googleAttemptRef.current;
+    const fail = (message: string) => {
+      if (!active()) return;
+      googleAttemptRef.current++;
+      setStorageAccessToken(null);
+      setState(current => current.token !== sessionToken ? current : ({
+        ...current, status: 'unauthenticated', token: null, apiAccessToken: null,
+        localAccountId: null, appData: null, gsiUser: null, pendingGoogleMode: null,
+        googleSessionExpiresAt: undefined, authMessage: message,
+      }));
+    };
 
-    const checkDrive = async () => {
-      if (state.status === 'pending-drive-check' && state.apiAccessToken && state.gsiUser) {
-        try {
-          userDataService.setActiveUserEmail(state.gsiUser.email);
-          const loadedData = await userDataService.loadUserData(
-            state.apiAccessToken,
-            state.gsiUser.email
-          );
-          const googleDurableAccountId = buildGoogleDurableAccountId(state.gsiUser.email);
-          let durableGoogleData: AppData | null = null;
-          if (googleDurableAccountId) {
-            try {
-              durableGoogleData = await loadAccountAppData(googleDurableAccountId);
-            } catch (error) {
-              console.warn('Unable to load durable Google workspace.', error);
-            }
+    const checkWorkspace = async () => {
+      try {
+        // Durable storage is authoritative. Never overwrite it with a stale
+        // Drive backup, and never interpret a failed read as account absence.
+        let data = await loadAccountAppData(accountId);
+        if (!active()) return;
+        if (!data) {
+          data = await userDataService.loadUserData(driveToken, identity.email);
+          if (!active()) return;
+          if (data) {
+            // Import only a verified matching legacy Drive workspace, and wait
+            // for durable write acknowledgement before opening the workspace.
+            await saveAccountAppData(accountId, data);
+            if (!active()) return;
           }
-
-          const recoveredData = loadedData || durableGoogleData;
-
-          if (recoveredData) { // Existing user
-            const mergedAppData = mergeStoredTermsAcceptance(
-              mergeGoogleIdentity(recoveredData, state.gsiUser),
-              state.gsiUser
-            );
-            setState(current => ({
-              ...current,
-              status: getGoogleWorkspaceStatus(mergedAppData, state.gsiUser),
-              appData: mergedAppData,
-              localAccountId: current.localAccountId || googleDurableAccountId || current.localAccountId,
-              gsiUser: null,
-              pendingGoogleMode: null,
-              authMessage: null,
-            }));
-          } else { // New user
-            const localGoogleMatch = findLocalAccountByGoogleEmail(state.gsiUser.email);
-            if (localGoogleMatch) {
-              let recoveredAppData = localGoogleMatch.appData;
-
-              try {
-                const durableAppData = await loadAccountAppData(localGoogleMatch.userId);
-                if (durableAppData) {
-                  recoveredAppData = durableAppData;
-                  saveLocalAuthAppData(localGoogleMatch.userId, durableAppData);
-                }
-              } catch (error) {
-                console.warn('Unable to load durable Google-linked workspace. Falling back to local recovery.', error);
-              }
-
-              const mergedAppData = mergeStoredTermsAcceptance(
-                mergeGoogleIdentity(recoveredAppData, state.gsiUser),
-                state.gsiUser
-              );
-              needsDriveCatchUpRef.current = true;
-              setState((current) => ({
-                ...current,
-                localAccountId: localGoogleMatch.userId,
-                status: getGoogleWorkspaceStatus(mergedAppData, state.gsiUser),
-                appData: mergedAppData,
-                gsiUser: null,
-              }));
-              return;
-            }
-
-            if (state.pendingGoogleMode !== 'new') {
-              const missingEmail = state.gsiUser.email;
-              setState((current) => ({
-                ...current,
-                status: 'unauthenticated',
-                token: null,
-                apiAccessToken: null,
-                appData: null,
-                gsiUser: null,
-                pendingGoogleMode: null,
-                authMessage:
-                  `No existing ClearFlow account was found for ${missingEmail}. Choose Create New Account to enroll and sign the required agreements.`,
-              }));
-              return;
-            }
-
-            const newUser: User = {
-              id: buildGoogleDurableAccountId(state.gsiUser.email) || crypto.randomUUID(),
-              ...state.gsiUser,
-              isVerified: false,
-              primaryContactType: 'google',
-            };
-            const newAppData = { user: newUser, entities: [] };
-            setState(current => ({
-              ...current,
-              status: 'pending-profile-setup',
-              appData: newAppData,
-              gsiUser: null,
-              pendingGoogleMode: null,
-              authMessage: null,
-            }));
-          }
-        } catch (error) {
-          console.error('Unable to load workspace after Google sign-in. Continuing with new-user profile setup.', error);
-          const localGoogleMatch = findLocalAccountByGoogleEmail(state.gsiUser.email);
-          if (localGoogleMatch) {
-            const mergedAppData = mergeStoredTermsAcceptance(
-              {
-                ...localGoogleMatch.appData,
-                user: {
-                  ...localGoogleMatch.appData.user,
-                  name: localGoogleMatch.appData.user.name || state.gsiUser.name,
-                  email: state.gsiUser.email,
-                  primaryContactType: 'google' as const,
-                },
-              },
-              state.gsiUser
-            );
-            needsDriveCatchUpRef.current = true;
-            setState((current) => ({
-              ...current,
-              localAccountId: localGoogleMatch.userId,
-              status: getGoogleWorkspaceStatus(mergedAppData, state.gsiUser),
-              appData: mergedAppData,
-              gsiUser: null,
-            }));
-            return;
-          }
-
-          if (state.pendingGoogleMode !== 'new') {
-            setState((current) => ({
-              ...current,
-              status: 'unauthenticated',
-              token: null,
-              apiAccessToken: null,
-              appData: null,
-              gsiUser: null,
-              pendingGoogleMode: null,
-              authMessage:
-                'ClearFlow could not verify an existing workspace. Retry Existing User Login, or choose Create New Account if this is your first enrollment.',
-            }));
-            return;
-          }
-
-          const newUser: User = {
-            id: buildGoogleDurableAccountId(state.gsiUser.email) || crypto.randomUUID(),
-            ...state.gsiUser,
-            isVerified: false,
-            primaryContactType: 'google',
-          };
-          const newAppData = { user: newUser, entities: [] };
-          setState(current => ({
-            ...current,
-            status: 'pending-profile-setup',
-            appData: newAppData,
-            gsiUser: null,
-            pendingGoogleMode: null,
-            authMessage: null,
-          }));
         }
+        if (data) {
+          if (data.user.email?.trim().toLowerCase() !== identity.email.trim().toLowerCase()) {
+            throw new Error('Workspace identity mismatch.');
+          }
+          const restored = data;
+          setState(current => current.token !== sessionToken ? current : ({
+            ...current, status: getGoogleWorkspaceStatus(restored, identity),
+            appData: restored, localAccountId: accountId, gsiUser: null,
+            pendingGoogleMode: null, authMessage: null,
+          }));
+        } else if (state.pendingGoogleMode === 'new') {
+          setState(current => current.token !== sessionToken ? current : ({
+            ...current, status: 'pending-profile-setup',
+            appData: { user: { id: accountId, ...identity, isVerified: false,
+              primaryContactType: 'google' }, entities: [] },
+            localAccountId: accountId, gsiUser: null, pendingGoogleMode: null, authMessage: null,
+          }));
+        } else {
+          fail('No verified durable or Google Drive workspace was found. Existing account recovery is required.');
+        }
+      } catch {
+        fail('Unable to verify your saved workspace. Please retry; your existing records were not replaced.');
       }
     };
-    checkDrive();
-  }, [
-    getGoogleWorkspaceStatus,
-    mergeStoredTermsAcceptance,
-    state.status,
-    state.apiAccessToken,
-    state.gsiUser,
-    state.pendingGoogleMode,
-  ]);
-
-  useEffect(() => {
-    if (state.status !== 'pending-drive-check' || !state.gsiUser) {
-      return;
-    }
-
-    const timeoutId = window.setTimeout(() => {
-      setState((current) => {
-        if (current.status !== 'pending-drive-check' || !current.gsiUser) {
-          return current;
-        }
-
-        if (current.pendingGoogleMode !== 'new') {
-          return {
-            ...current,
-            status: 'unauthenticated',
-            token: null,
-            apiAccessToken: null,
-            appData: null,
-            gsiUser: null,
-            pendingGoogleMode: null,
-            authMessage:
-              'Existing-account lookup timed out before a saved workspace was confirmed. Retry Existing User Login.',
-          };
-        }
-
-        const newUser: User = {
-          ...(current.appData?.user || {
-            id: buildGoogleDurableAccountId(current.gsiUser.email) || crypto.randomUUID(),
-            ...current.gsiUser,
-            isVerified: false,
-            primaryContactType: 'google' as const,
-          }),
-        };
-
-        return {
-          ...current,
-          status: 'pending-profile-setup',
-          appData: current.appData || { user: newUser, entities: [] },
-          gsiUser: null,
-          pendingGoogleMode: null,
-          authMessage: null,
-        };
-      });
-    }, 8000);
-
-    return () => window.clearTimeout(timeoutId);
-  }, [
-    getGoogleWorkspaceStatus,
-    state.status,
-    state.gsiUser,
-    state.pendingGoogleMode,
-  ]);
+    // Allow a cold backend start, but do not silently enroll on a timeout.
+    const timeout = window.setTimeout(() => fail('Workspace lookup timed out. Please retry.'), 30000);
+    void checkWorkspace().finally(() => window.clearTimeout(timeout));
+    return () => { cancelled = true; window.clearTimeout(timeout); };
+  }, [getGoogleWorkspaceStatus, state.status, state.apiAccessToken, state.gsiUser, state.pendingGoogleMode, state.token]);
 
   useEffect(() => {
     if (!state.appData?.user.email || state.appData.user.primaryContactType !== 'google') {
@@ -988,164 +768,108 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   }, [state.appData?.user.email, state.appData?.user.name, state.appData?.user.primaryContactType]);
 
   useEffect(() => {
-    if (state.status !== 'pending-gsi') {
-      return;
-    }
-
+    if (state.status !== 'pending-gsi') return;
     const timeoutId = window.setTimeout(() => {
-      setState((current) => {
-        if (current.status !== 'pending-gsi') {
-          return current;
-        }
-
-        const fallbackIdentity = current.gsiUser || lastKnownGoogleUser;
-
-        if (current.pendingGoogleMode !== 'new') {
-          return {
-            ...current,
-            status: 'unauthenticated',
-            gsiUser: null,
-            token: null,
-            apiAccessToken: null,
-            appData: null,
-            pendingGoogleMode: null,
-            authMessage:
-              'Existing-account sign-in did not complete. Retry Existing User Login; first-time users must choose Create New Account.',
-          };
-        }
-
-        const fallbackUser =
-          current.appData?.user || buildProvisionalGoogleUser(fallbackIdentity);
-
-        if (!fallbackUser) {
-          return {
-            ...current,
-            status: 'unauthenticated',
-            gsiUser: null,
-            token: null,
-            apiAccessToken: null,
-            appData: null,
-            pendingGoogleMode: null,
-            authMessage: 'New-account enrollment could not confirm your Google identity. Please retry.',
-          };
-        }
-
-        return {
-          ...current,
-          status: 'pending-profile-setup',
-          appData: current.appData || { user: fallbackUser, entities: [] },
-          gsiUser: null,
-          pendingGoogleMode: null,
-          authMessage: null,
-        };
-      });
+      googleAttemptRef.current++;
+      googleCallbackPendingRef.current = false;
+      setStorageAccessToken(null);
+      setState(current => current.status !== 'pending-gsi' ? current : ({
+        ...current, token: null, apiAccessToken: null, localAccountId: null,
+        appData: null, gsiUser: null, googleSessionExpiresAt: undefined,
+        status: 'unauthenticated', pendingGoogleMode: null,
+        authMessage: 'Google sign-in timed out. Please retry.',
+      }));
     }, 30000);
-
     return () => window.clearTimeout(timeoutId);
-  }, [
-    buildProvisionalGoogleUser,
-    getGoogleWorkspaceStatus,
-    lastKnownGoogleUser,
-    mergeStoredTermsAcceptance,
-    state.status,
-    state.pendingGoogleMode,
-  ]);
+  }, [state.status]);
 
+  // Browser hints are for the sign-in UI only. Restore from a validated,
+  // HttpOnly-cookie-backed server session and its own durable account.
   useEffect(() => {
-    if (state.status !== 'unauthenticated' || state.appData || !lastKnownGoogleUser?.email) {
-      return;
-    }
-
-    const localGoogleMatch = findLocalAccountByGoogleEmail(lastKnownGoogleUser.email);
-    if (!localGoogleMatch) {
-      return;
-    }
-
-    let cancelled = false;
-
-    const restoreRememberedSession = async () => {
-      let recoveredAppData = localGoogleMatch.appData;
-
+    const controller = new AbortController();
+    const attempt = googleAttemptRef.current;
+    const active = () => !controller.signal.aborted && attempt === googleAttemptRef.current;
+    const timeout = window.setTimeout(() => {
+      if (!active()) return;
+      controller.abort();
+      setStorageAccessToken(null);
+      setIsInitialized(true);
+      setState(current => ({ ...current, authMessage: 'Session restoration timed out. Please sign in.' }));
+    }, 30000);
+    const restore = async () => {
       try {
-        const durableAppData = await loadAccountAppData(localGoogleMatch.userId);
-        if (durableAppData) {
-          recoveredAppData = durableAppData;
-          saveLocalAuthAppData(localGoogleMatch.userId, durableAppData);
+        if (googleRestoreSuppressed()) return;
+        const session = await restoreGoogleServerSession(controller.signal);
+        if (!session || !active()) return;
+        const email = session.user.email.trim().toLowerCase();
+        const accountId = buildGoogleDurableAccountId(email)!;
+        setStorageAccessToken(session.token, accountId);
+        const appData = await loadAccountAppData(accountId);
+        if (!active()) return;
+        // A missing or mismatched durable workspace is not a successful login.
+        if (!appData || appData.user.email?.trim().toLowerCase() !== email) {
+          throw new Error('Verified workspace unavailable.');
         }
-      } catch (error) {
-        console.warn('Failed to rehydrate remembered Google session from durable storage.', error);
+        initialDataLoaded.current = false;
+        userDataService.setActiveUserEmail(email);
+        setState(current => ({
+          ...current, token: session.token, apiAccessToken: null,
+          localAccountId: accountId, googleSessionExpiresAt: Date.now() + session.expiresIn * 1000,
+          appData, status: getGoogleWorkspaceStatus(appData), authMessage: null,
+        }));
+      } catch {
+        if (!active()) return;
+        setStorageAccessToken(null);
+        setState(current => ({
+          ...current, authMessage: 'The saved session could not restore a verified workspace. Please sign in.',
+        }));
+      } finally {
+        window.clearTimeout(timeout);
+        if (active()) setIsInitialized(true);
       }
-
-      if (cancelled) {
-        return;
-      }
-
-      const mergedAppData = mergeStoredTermsAcceptance(
-        {
-          ...recoveredAppData,
-          user: {
-            ...recoveredAppData.user,
-            name: recoveredAppData.user.name || lastKnownGoogleUser.name,
-            email: lastKnownGoogleUser.email,
-            primaryContactType: 'google',
-          },
-        },
-        lastKnownGoogleUser
-      );
-
-      initialDataLoaded.current = false;
-      userDataService.setActiveUserEmail(lastKnownGoogleUser.email);
-      setState((current) => {
-        if (current.status !== 'unauthenticated' || current.appData) {
-          return current;
-        }
-
-        return {
-          ...current,
-          localAccountId: localGoogleMatch.userId,
-          appData: mergedAppData,
-          status: getGoogleWorkspaceStatus(mergedAppData, lastKnownGoogleUser),
-        };
-      });
     };
-
-    void restoreRememberedSession();
-
-    return () => {
-      cancelled = true;
-    };
-  }, [
-    getGoogleWorkspaceStatus,
-    lastKnownGoogleUser,
-    mergeStoredTermsAcceptance,
-    state.appData,
-    state.status,
-  ]);
+    void restore();
+    return () => { controller.abort(); window.clearTimeout(timeout); };
+    // Only on mount; a remembered email or state change cannot trigger a login.
+  }, [getGoogleWorkspaceStatus]);
 
   useEffect(() => {
-    setIsInitialized(true);
-  }, []);
+    if (!state.googleSessionExpiresAt || !state.token?.startsWith('cfg_')) return;
+    const expire = () => {
+      googleAttemptRef.current++;
+      googleCallbackPendingRef.current = false;
+      setStorageAccessToken(null);
+      setState(current => ({
+        ...current, token: null, apiAccessToken: null, localAccountId: null,
+        googleSessionExpiresAt: undefined, appData: null, gsiUser: null,
+        pendingGoogleMode: null, status: 'unauthenticated',
+        authMessage: 'Your ClearFlow session expired. Please sign in again.',
+      }));
+    };
+    const delay = state.googleSessionExpiresAt - Date.now();
+    if (delay <= 0) { expire(); return; }
+    const timer = window.setTimeout(expire, delay);
+    return () => window.clearTimeout(timer);
+  }, [state.googleSessionExpiresAt, state.token]);
+
+  useEffect(() => {
+    if (!state.apiAccessToken || !state.driveAccessExpiresAt) return;
+    const token = state.apiAccessToken;
+    const expireDrive = () => setState(current => current.apiAccessToken !== token ? current : ({
+      ...current, apiAccessToken: null, driveAccessExpiresAt: undefined,
+    }));
+    const delay = state.driveAccessExpiresAt - Date.now();
+    if (delay <= 0) { expireDrive(); return; }
+    const timer = window.setTimeout(expireDrive, delay);
+    return () => window.clearTimeout(timer);
+  }, [state.apiAccessToken, state.driveAccessExpiresAt]);
 
   const ensureGoogleClients = useCallback(async () => {
     if (!isConfigured) {
       return false;
     }
 
-    if (typeof google !== 'undefined' && google.accounts) {
-      if (!googleClientsInitializedRef.current) {
-        const client = google.accounts.oauth2.initCodeClient({
-          client_id: getGoogleClientId(),
-          scope: GOOGLE_DRIVE_SCOPE,
-          ux_mode: 'popup',
-          callback: handleAuthorizationCodeResponse,
-        });
-        setTokenClient(client);
-        tokenClientRef.current = client;
-        googleClientsInitializedRef.current = true;
-      }
-
-      return true;
-    }
+    if (typeof google !== 'undefined' && google.accounts?.oauth2) return true;
 
     if (!googleScriptPromiseRef.current) {
       googleScriptPromiseRef.current = new Promise<void>((resolve, reject) => {
@@ -1182,20 +906,8 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       return false;
     }
 
-    if (typeof google !== 'undefined' && google.accounts && !googleClientsInitializedRef.current) {
-      const client = google.accounts.oauth2.initCodeClient({
-        client_id: getGoogleClientId(),
-        scope: GOOGLE_DRIVE_SCOPE,
-        ux_mode: 'popup',
-        callback: handleAuthorizationCodeResponse,
-      });
-      setTokenClient(client);
-      tokenClientRef.current = client;
-      googleClientsInitializedRef.current = true;
-    }
-
-    return typeof google !== 'undefined' && !!google.accounts;
-  }, [GOOGLE_DRIVE_SCOPE, handleAuthorizationCodeResponse, isConfigured]);
+    return typeof google !== 'undefined' && !!google.accounts?.oauth2;
+  }, [isConfigured]);
 
   const startGoogleSignIn = useCallback(async (mode: 'new' | 'existing' | 'returning' = 'existing') => {
     if (!isConfigured) {
@@ -1203,29 +915,48 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     }
 
     const ready = await ensureGoogleClients();
-    const activeTokenClient = tokenClientRef.current || tokenClient;
-    if (!ready || !activeTokenClient) {
+    if (!ready) {
       return { success: false, error: 'Google sign-in is not ready yet. Try again in a moment.' };
     }
 
+    if (googleCallbackPendingRef.current) return { success: false, error: 'Google sign-in is already in progress.' };
+    const attempt = ++googleAttemptRef.current;
+    googleCallbackPendingRef.current = true;
+    setGoogleRestoreSuppressed(true);
+    setStorageAccessToken(null);
     setState((current) => ({
       ...current,
       status: 'pending-gsi',
+      token: null, apiAccessToken: null, localAccountId: null, appData: null, googleSessionExpiresAt: undefined,
       gsiUser: null,
       pendingCredentialAuth: null,
       pendingGoogleMode: mode,
       authMessage: null,
     }));
 
-      activeTokenClient.requestCode({
-        prompt:
-          mode === 'new'
-            ? 'consent select_account'
-            : '',
+    const callback = (response: any) => {
+      if (attempt === googleAttemptRef.current) handleAuthorizationCodeResponse(response);
+    };
+    try {
+      // The code client accepts configuration at initialization, not requestCode.
+      // Each popup gets its own callback, so a timed-out popup cannot reopen a
+      // different account after the user starts another attempt.
+      const client = google.accounts.oauth2.initCodeClient({
+        client_id: getGoogleClientId(),
+        scope: GOOGLE_DRIVE_SCOPE,
+        ux_mode: 'popup',
+        include_granted_scopes: true,
+        select_account: mode === 'new',
+        callback,
+        error_callback: () => callback({ error: 'popup_failed' }),
       });
-
-    return { success: true };
-  }, [ensureGoogleClients, isConfigured, tokenClient]);
+      client.requestCode();
+      return { success: true };
+    } catch {
+      callback({ error: 'popup_failed' });
+      return { success: false, error: 'Unable to open Google sign-in. Please retry.' };
+    }
+  }, [ensureGoogleClients, handleAuthorizationCodeResponse, isConfigured, GOOGLE_DRIVE_SCOPE]);
 
   const renderGoogleButton = useCallback((elementId: string) => {
     if (!isInitialized || !isConfigured) {
@@ -1287,6 +1018,10 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     const email = input.contactValue.trim().toLowerCase();
     try {
       await requestSecureEmailCode(email);
+      googleAttemptRef.current++;
+      googleCallbackPendingRef.current = false;
+      setGoogleRestoreSuppressed(true);
+      setStorageAccessToken(null);
       setState(current => ({
         ...current,
         pendingCredentialAuth: {
@@ -1441,7 +1176,7 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     };
 
     try {
-      if (state.localAccountId) {
+      if (state.localAccountId?.startsWith('local:')) {
         await updateLocalAccountCredentials({
           userId: state.localAccountId,
           appData: nextAppData,
@@ -1476,7 +1211,7 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       setState((current) => ({
         ...current,
         appData: nextAppData,
-        localAccountId: backupAccountId,
+        localAccountId: current.token?.startsWith('cfg_') ? current.localAccountId : backupAccountId,
       }));
       return { success: true };
     } catch (error) {
@@ -1530,7 +1265,7 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     const updatedUser = {
       ...state.appData.user,
       name,
-      email: email || state.appData.user.email,
+      email: state.token?.startsWith('cfg_') ? state.appData.user.email : email || state.appData.user.email,
       phone: phone || state.appData.user.phone,
       userHandle: userHandle || state.appData.user.userHandle,
       referralCode: buildReferralCode({
@@ -1542,7 +1277,7 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       referredByCode:
         state.appData.user.referredByCode ||
         loadReferralCodeFromLocation(),
-      isVerified: Boolean(state.apiAccessToken) || state.appData.user.isVerified,
+      isVerified: Boolean(state.token?.startsWith('cfg_') || state.apiAccessToken) || state.appData.user.isVerified,
       primaryContactType: state.appData.user.primaryContactType || (state.apiAccessToken ? 'google' : state.appData.user.primaryContactType),
       wealthMandate:
         wealthMandate ||
@@ -1586,7 +1321,7 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         finalAppData.user.clearflowTermsVersion || CLEARFLOW_TERMS_VERSION,
     });
 
-    if (state.apiAccessToken) {
+    if (state.token?.startsWith('cfg_')) {
       // Complete Google onboarding only after the authenticated workspace is durably saved.
       // Drive and local backup are secondary copies; neither can bypass durable storage.
       initialDataLoaded.current = true;
@@ -1611,14 +1346,14 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
             console.warn('Google onboarding local backup unavailable.', backupError);
           }
           try {
-            await userDataService.saveUserData(state.apiAccessToken!, finalAppData);
+            if (state.apiAccessToken) await userDataService.saveUserData(state.apiAccessToken, finalAppData);
           } catch (driveError) {
             console.warn('Google Drive secondary backup unavailable.', driveError);
           }
           setState((current) => ({
             ...current,
             appData: finalAppData,
-            localAccountId: backupAccountId || current.localAccountId,
+            localAccountId: googleDurableAccountId,
             status: 'authenticated',
           }));
           clearStoredMembershipDraft();
@@ -1747,18 +1482,26 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   };
 
   const logout = () => {
-    if (state.localAccountId?.startsWith('local:') && state.token) {
+    googleAttemptRef.current++;
+    googleCallbackPendingRef.current = false;
+    setGoogleRestoreSuppressed(true);
+    if (state.token?.startsWith('cfg_')) {
+      void logoutGoogleServerSession(state.token).catch(error => {
+        console.error('Server session revocation did not complete.', error);
+        setState(current => current.token ? current : ({ ...current,
+          authMessage: 'Signed out locally, but server revocation could not be confirmed. Retry sign-out when connected.',
+        }));
+      });
+    } else if (state.localAccountId?.startsWith('local:') && state.token) {
       void revokeSecureSession(state.token).catch(() => {});
     }
     setStorageAccessToken(null);
     if (typeof google !== 'undefined' && google.accounts) {
       google.accounts.id.disableAutoSelect();
     }
+    userDataService.setActiveUserEmail(null);
     userDataService.clearCache();
     initialDataLoaded.current = false;
-    needsDriveCatchUpRef.current = false;
-    tokenClientRef.current = null;
-    googleClientsInitializedRef.current = false;
     setSavingStatus('idle');
     setState({
       token: null,
@@ -1774,71 +1517,14 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   };
 
   const requestDriveAccess = async () => {
-    if (!isConfigured) {
-      return;
-    }
-    await ensureGoogleClients();
-    const activeTokenClient = tokenClientRef.current || tokenClient;
-    if (activeTokenClient) {
-      setState((current) => ({
-        ...current,
-        status:
-          current.appData?.user && current.status !== 'unauthenticated'
-              ? 'pending-gsi'
-              : current.status,
-      }));
-      activeTokenClient.requestCode({ prompt: '' });
-    }
+    await startGoogleSignIn('returning');
   };
 
   const continueGoogleOnboardingFallback = () => {
-    setState((current) => {
-      if (current.status !== 'pending-gsi' && current.status !== 'pending-drive-check') {
-        return current;
-      }
-
-      const fallbackIdentity = current.gsiUser || lastKnownGoogleUser;
-
-      if (current.pendingGoogleMode !== 'new') {
-        return {
-          ...current,
-          status: 'unauthenticated',
-          gsiUser: null,
-          token: null,
-          apiAccessToken: null,
-          appData: null,
-          pendingGoogleMode: null,
-          authMessage:
-            'ClearFlow could not confirm an existing account from this sign-in attempt. Retry Existing User Login or choose Create New Account.',
-        };
-      }
-
-      const fallbackUser =
-        current.appData?.user || buildProvisionalGoogleUser(fallbackIdentity);
-
-      if (!fallbackUser) {
-        return {
-          ...current,
-          status: 'unauthenticated',
-          gsiUser: null,
-          token: null,
-          apiAccessToken: null,
-          appData: null,
-          pendingGoogleMode: null,
-          authMessage: 'New-account enrollment could not confirm an identity. Please retry.',
-        };
-      }
-
-      return {
-        ...current,
-        status: 'pending-profile-setup',
-        appData: current.appData || { user: fallbackUser, entities: [] },
-        gsiUser: null,
-        pendingGoogleMode: null,
-        authMessage: null,
-      };
-    });
+    // Never use remembered identity or provisional data as proof of login.
+    logout();
   };
+
 
   const value: AuthContextType = {
     isInitialized,
@@ -1858,7 +1544,7 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     verifyCredentialAuth,
     signInWithPassword,
     cancelCredentialAuth,
-    isLocalCredentialFlow: Boolean(state.localAccountId && !state.apiAccessToken),
+    isLocalCredentialFlow: Boolean(state.localAccountId?.startsWith('local:') && !state.apiAccessToken),
     updateUser,
     updateEntities,
     updateCoreDataSnapshot,

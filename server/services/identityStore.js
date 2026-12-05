@@ -118,7 +118,7 @@ export async function issueGoogleSession(verifiedEmail) {
       [email]
     )).rows[0];
     if (!user || user.disabled) throw new Error('Account disabled');
-    const token = crypto.randomBytes(32).toString('base64url');
+    const token = 'cfg_' + crypto.randomBytes(32).toString('base64url');
     await client.query(
       "INSERT INTO clearflow_login_sessions(digest,user_id,expires) VALUES($1,$2,NOW()+INTERVAL '12 hours')",
       [hash(token), user.id]
@@ -131,4 +131,18 @@ export async function issueGoogleSession(verifiedEmail) {
   } finally {
     client.release();
   }
+}
+
+// Google sessions are distinct from email-code sessions. Expiry and revocation
+// are enforced against server time, not a browser-supplied timestamp.
+export async function lookupGoogleSession(token) {
+  if (!authConfigured() || !/^cfg_[A-Za-z0-9_-]{43}$/.test(token || '')) return null;
+  await prepareAuth();
+  const result = await pool.query(`SELECT u.id,u.email,u.role,
+    FLOOR(EXTRACT(EPOCH FROM (s.expires-NOW())))::int AS "expiresIn"
+    FROM clearflow_login_sessions s JOIN clearflow_identity u ON u.id=s.user_id
+    WHERE s.digest=$1 AND s.revoked=FALSE AND s.expires>NOW() AND u.disabled=FALSE`, [hash(token)]);
+  const row = result.rows[0];
+  if (!row || row.expiresIn <= 0) return null;
+  return { token, expiresIn: row.expiresIn, user: { id: row.id, email: row.email, role: row.role } };
 }

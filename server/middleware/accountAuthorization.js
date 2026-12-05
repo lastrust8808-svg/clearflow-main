@@ -1,4 +1,4 @@
-import { lookupSession } from '../services/identityStore.js';
+import { lookupSession, lookupGoogleSession } from '../services/identityStore.js';
 
 // Fail-closed authorization for account-scoped storage.
 // Google access tokens are verified by Google on the server, not trusted as decoded client claims.
@@ -21,6 +21,21 @@ export async function requireAccountAccess(req, res, next) {
   }
   if (!accountId || !accountId.startsWith('google:')) {
     return res.status(403).json({ success: false, error: 'Account requires server-side identity migration.' });
+  }
+  // New Google logins use the revocable ClearFlow session for durable storage,
+  // independently of the shorter-lived Google Drive access token.
+  if (match[1].startsWith('cfg_')) {
+    try {
+      const session = await lookupGoogleSession(match[1]);
+      if (!session) return res.status(401).json({ success: false, error: 'Session expired.' });
+      if (accountId !== 'google:' + session.user.email.trim().toLowerCase()) {
+        return res.status(403).json({ success: false, error: 'Account mismatch.' });
+      }
+      req.verifiedIdentity = session.user;
+      return next();
+    } catch {
+      return res.status(503).json({ success: false, error: 'Session unavailable.' });
+    }
   }
   try {
     const controller = new AbortController();

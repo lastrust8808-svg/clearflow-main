@@ -28,6 +28,7 @@ const PORT = process.env.PORT || 8000;
 // Enable CORS for all routes to allow frontend requests
 const allowedOrigins = configuredOrigins(process.env.CLEARFLOW_ALLOWED_ORIGINS);
 app.use(cors({
+  credentials: true,
   origin(origin, callback) {
     if (isAllowedBrowserOrigin(origin, allowedOrigins)) return callback(null, true);
     return callback(new Error('Origin not allowed by CORS policy'));

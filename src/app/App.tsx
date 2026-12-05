@@ -1120,7 +1120,7 @@ export default function App({
     }
   };
 
-  if (!auth.isInitialized && auth.authStatus !== 'unauthenticated') {
+  if (!auth.isInitialized && !publicRoute) {
     return (
       <LoadingShell
         title="Preparing ClearFlow"
@@ -1175,13 +1175,10 @@ export default function App({
   }
 
     if (auth.authStatus === 'pending-gsi' || auth.authStatus === 'pending-drive-check') {
-      const canContinueOnboarding = Boolean(auth.appData?.user || auth.lastKnownGoogleUser);
       return (
         <LoadingShell
           title="Connecting Secure Access"
           subtitle="Authorizing Google identity, requesting Drive access, and loading the user workspace in one flow."
-          actionLabel={canContinueOnboarding ? 'Continue Onboarding Now' : undefined}
-          onAction={canContinueOnboarding ? () => auth.continueGoogleOnboardingFallback() : undefined}
         secondaryActionLabel="Need Sign-In Help?"
         onSecondaryAction={openAccessRecoveryHelp}
       />

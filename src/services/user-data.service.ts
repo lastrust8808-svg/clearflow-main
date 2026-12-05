@@ -1,10 +1,5 @@
 import { googleDriveService } from './google-drive.service';
 import { AppData } from '../types/app.models';
-import {
-    getAccountPersistenceMode,
-    loadAccountAppData,
-    saveAccountAppData,
-} from './accountPersistence.service';
 
 const FILE_NAME = 'clear-flow-app-data.json';
 const FILE_ID_INDEX_KEY = 'clear-flow-drive-file-id-index-v2';
@@ -78,74 +73,32 @@ class UserDataService {
         this.activeEmail = normalizeEmail(email) || null;
     }
 
+    // Caller must first check durable workspace storage. Only read Drive for
+    // legacy migration; an API failure is never equivalent to file absence.
     async loadUserData(accessToken: string, email?: string): Promise<AppData | null> {
-        try {
-            const scopedEmail = normalizeEmail(email) || this.activeEmail || null;
-            const googleAccountId = buildGoogleAccountId(scopedEmail);
-
-            if (googleAccountId) {
-                const persistenceMode = await getAccountPersistenceMode(googleAccountId);
-
-                if (persistenceMode === 'owner_database') {
-                    try {
-                        const durableData = await loadAccountAppData(googleAccountId);
-                        if (durableData) {
-                            return durableData;
-                        }
-                    } catch (error) {
-                        console.warn(
-                            'Owner database workspace was not available yet. Falling back to Google Drive seed.',
-                            error
-                        );
-                    }
-                }
-            }
-
-            let fileId = this.getScopedFileId(scopedEmail);
-
-            if (!fileId) {
-                fileId = await googleDriveService.findFileInAppDataFolder(accessToken, FILE_NAME);
-                if (fileId) {
-                    this.setScopedFileId(scopedEmail, fileId);
-                }
-            }
-
-            if (!fileId) {
-                return null; // File doesn't exist, new user.
-            }
-
-            const driveData = await googleDriveService.getFileContent(accessToken, fileId);
-
-            if (googleAccountId) {
-                const persistenceMode = await getAccountPersistenceMode(googleAccountId);
-                if (persistenceMode === 'owner_database') {
-                    void saveAccountAppData(googleAccountId, driveData).catch((error) => {
-                        console.warn('Failed to seed owner database from Google Drive.', error);
-                    });
-                }
-            }
-
-            return driveData;
-        } catch (error) {
-            console.error("Error loading user data, treating as new user.", error);
-            this.clearCache(email);
-            return null;
+        const scopedEmail = normalizeEmail(email) || this.activeEmail || null;
+        if (!scopedEmail) throw new Error('Verified email required for Drive recovery.');
+        // Discover the file under the current Google token, not a cached ID.
+        const fileId = await googleDriveService.findFileInAppDataFolder(accessToken, FILE_NAME);
+        if (!fileId) return null;
+        const data = await googleDriveService.getFileContent(accessToken, fileId);
+        if (normalizeEmail(data?.user?.email) !== scopedEmail) {
+            throw new Error('Drive workspace identity mismatch.');
         }
+        this.setScopedFileId(scopedEmail, fileId);
+        return data;
     }
 
     async saveUserData(accessToken: string, data: AppData): Promise<void> {
         const content = JSON.stringify(data, null, 2);
         const scopedEmail = normalizeEmail(data.user.email) || this.activeEmail || null;
-        const googleAccountId = buildGoogleAccountId(scopedEmail);
-
-        if (googleAccountId) {
-            const persistenceMode = await getAccountPersistenceMode(googleAccountId);
-            if (persistenceMode === 'owner_database') {
-                await saveAccountAppData(googleAccountId, data);
-            }
+        if (!scopedEmail || scopedEmail !== this.activeEmail) {
+            throw new Error('Drive backup requires the active verified email.');
         }
 
-        let fileId = this.getScopedFileId(scopedEmail);
+        // Durable-first login does not fetch Drive metadata. Discover the
+        // existing backup before creating a duplicate.
+        let fileId = await googleDriveService.findFileInAppDataFolder(accessToken, FILE_NAME);
 
         if (fileId) {
             await googleDriveService.updateFileContent(accessToken, fileId, content);
