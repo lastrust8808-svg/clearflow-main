@@ -62,8 +62,13 @@ jobs:
           await c.connect();
           await c.query('CREATE DATABASE clearflow_legacy_test');
           await c.query('CREATE DATABASE clearflow_restore_test');
+          await c.query('CREATE DATABASE clearflow_google_session_test');
           await c.end();
           JS
+      - name: Verify Google session expiry, revocation and tenant isolation
+        run: node --test tests/integration/googleSessionDatabase.test.js
+        env:
+          CLEARFLOW_GOOGLE_SESSION_TEST_DATABASE_URL: postgres://postgres:clearflow-ci-only@localhost:5432/clearflow_google_session_test
       - run: npm run test:legacy
       - run: npm run test:storage
       - name: Verify production HTTP runtime and restart retention

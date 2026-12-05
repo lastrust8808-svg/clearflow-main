@@ -1,5 +1,6 @@
-import { authConfigured, issueChallenge, exchangeChallenge, lookupSession, revokeToken, issueGoogleSession } from '../services/identityStore.js';
+import { authConfigured, issueChallenge, exchangeChallenge, lookupSession, revokeToken, issueGoogleSession, lookupGoogleSession } from '../services/identityStore.js';
 import express from 'express';
+import { createGoogleSessionRouter, setGoogleSessionCookie } from './googleSession.js';
 import { isMailerConfigured, sendPlainEmail } from '../utils/mailer.js';
 import { isSmsConfigured, sendVerificationSms } from '../utils/messenger.js';
 
@@ -33,6 +34,12 @@ function getAllowedGoogleOrigins() {
     configured.length > 0 ? configured : Array.from(DEFAULT_ALLOWED_GOOGLE_ORIGINS)
   );
 }
+
+router.use('/session/google', createGoogleSessionRouter({
+  lookup: lookupGoogleSession,
+  revoke: revokeToken,
+  allowedOrigins: getAllowedGoogleOrigins,
+}));
 
 async function fetchGoogleUserProfile(accessToken) {
   const response = await fetch('https://openidconnect.googleapis.com/v1/userinfo', {
@@ -160,6 +167,7 @@ router.post('/session/email/verify', async (req, res) => {
   }
 });
 router.get('/session/me', async (req, res) => {
+  res.set('Cache-Control', 'no-store');
   try {
     const token = /^Bearer (\\S+)$/i.exec(req.get('authorization') || '')?.[1];
     const user = await lookupSession(token);
@@ -277,6 +285,7 @@ router.post('/google/exchange', async (req, res) => {
       return res.status(503).json({ success: false, error: 'Server-side authentication is not configured.' });
     }
     const session = await issueGoogleSession(profile.email);
+    setGoogleSessionCookie(res, session);
 
     return res.status(200).json({
       session,
