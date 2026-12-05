@@ -73,3 +73,9 @@ test('HTTP session restore is cookie-bound, origin-scoped, revocable and fail-cl
   // A retained or replayed cookie cannot restore a revoked session.
   assert.equal((await post()).status, 401);
 });
+
+test('the welcome screen waits for server-session restoration before opening a new popup', () => {
+  const app = readFileSync(new URL('../src/app/App.tsx', import.meta.url), 'utf8');
+  assert.match(app, /if \(!auth\.isInitialized && !publicRoute\)/);
+  assert.doesNotMatch(app, /Continue Onboarding Now/);
+});
