@@ -16,7 +16,6 @@ process.env.CLEARFLOW_AUTH_DATABASE_URL = url;
 process.env.CLEARFLOW_AUTH_SECRET = 'test-auth-secret-that-is-at-least-32-characters';
 process.env.ENCRYPTION_KEY = 'test-vault-secret-that-is-at-least-32-characters';
 process.env.NODE_ENV = 'production';
-const migrations = ['001_storage_foundation.sql', '002_plaid_items_and_legacy_records.sql'];
 
 // This suite requires a disposable database, never a deployment database.
 test('committed storage survives a new process; HTTP isolation, grants and sessions fail closed', async t => {
@@ -24,8 +23,13 @@ test('committed storage survives a new process; HTTP isolation, grants and sessi
   t.after(() => client.end());
   const readinessEnv = {...process.env, CLEARFLOW_OWNER_DATABASE_URL: ''};
   await assert.rejects(checkProductionReadiness(readinessEnv), /schema is missing/);
-  for (let pass = 0; pass < 2; pass++) for (const file of migrations) {
-    await client.query(readFileSync(new URL('../../server/db/versions/' + file, import.meta.url), 'utf8'));
+  // Run the same CLI entry point used by the hosted staging migration job,
+  // twice against the disposable CI target, rather than duplicating its SQL.
+  for (let pass = 0; pass < 2; pass++) {
+    const output = execFileSync(process.execPath, ['server/scripts/applyStagingMigration.js'], {
+      env: { ...process.env, CLEARFLOW_STAGING_DATABASE_URL: url }, encoding: 'utf8',
+    });
+    assert.match(output, /six required tables plus both migration versions verified/);
   }
   const identity = await import('../../server/services/identityStore.js');
   await identity.prepareAuth();
