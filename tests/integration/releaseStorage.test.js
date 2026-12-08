@@ -16,7 +16,6 @@ process.env.CLEARFLOW_AUTH_DATABASE_URL = url;
 process.env.CLEARFLOW_AUTH_SECRET = 'test-auth-secret-that-is-at-least-32-characters';
 process.env.ENCRYPTION_KEY = 'test-vault-secret-that-is-at-least-32-characters';
 process.env.NODE_ENV = 'production';
-const migrations = ['001_storage_foundation.sql', '002_plaid_items_and_legacy_records.sql'];
 
 // This suite requires a disposable database, never a deployment database.
 test('committed storage survives a new process; HTTP isolation, grants and sessions fail closed', async t => {
@@ -24,11 +23,15 @@ test('committed storage survives a new process; HTTP isolation, grants and sessi
   t.after(() => client.end());
   const readinessEnv = {...process.env, CLEARFLOW_OWNER_DATABASE_URL: ''};
   await assert.rejects(checkProductionReadiness(readinessEnv), /schema is missing/);
-  for (let pass = 0; pass < 2; pass++) for (const file of migrations) {
-    await client.query(readFileSync(new URL('../../server/db/versions/' + file, import.meta.url), 'utf8'));
+  // Run the same CLI entry point used by the hosted staging migration job,
+  // twice against the disposable CI target, rather than duplicating its SQL.
+  for (let pass = 0; pass < 2; pass++) {
+    const output = execFileSync(process.execPath, ['server/scripts/applyStagingMigration.js'], {
+      env: { ...process.env, CLEARFLOW_STAGING_DATABASE_URL: url }, encoding: 'utf8',
+    });
+    assert.match(output, /nine required tables plus three migration versions verified/);
   }
-  const identity = await import('../../server/services/identityStore.js');
-  await identity.prepareAuth();
+  // A fresh staging migration must bootstrap every table required by startup.
   await checkProductionReadiness(readinessEnv);
   const { default: storage } = await import('../../server/routes/storage.js');
   const { default: b2b } = await import('../../server/routes/b2b.js');
@@ -38,7 +41,7 @@ test('committed storage survives a new process; HTTP isolation, grants and sessi
   t.after(() => new Promise(resolve => server.close(resolve)));
   const users = {};
   for (const name of ['alice', 'bob']) {
-    const id = crypto.randomUUID(), token = crypto.randomBytes(32).toString('hex');
+    const id = crypto.randomUUID(), token = crypto.randomBytes(32).toString('base64url');
     const digest = crypto.createHmac('sha256', process.env.CLEARFLOW_AUTH_SECRET).update(token).digest('hex');
     await client.query('INSERT INTO clearflow_identity(id,email) VALUES($1,$2)', [id, id + '@example.test']);
     await client.query("INSERT INTO clearflow_login_sessions(digest,user_id,expires) VALUES($1,$2,NOW()+INTERVAL '1 hour')", [digest,id]);
@@ -142,7 +145,11 @@ test('committed storage survives a new process; HTTP isolation, grants and sessi
     console.log('fresh-process retention passed'); process.exit(0);
   `, alice.account,item.itemId], { encoding: 'utf8', timeout: 20000 });
   assert.match(child, /retention passed/);
-  await identity.revokeToken(alice.token); assert.equal((await req(alice,workspace)).status, 401);
+  const { revokeToken } = await import('../../server/services/identityStore.js');
+  await revokeToken(alice.token);
+  assert.equal((await req(alice,workspace)).status, 401);
+  assert.equal((await req(alice,workspace,'PUT',{user:{id:alice.id},retained:'revoked-write'})).status,401);
+  assert.equal((await req(alice,file+'/document')).status,401);
   await client.query("UPDATE clearflow_login_sessions SET expires=NOW()-INTERVAL '1 second' WHERE user_id=$1", [bob.id]);
   assert.equal((await req(bob,'/storage/accounts/' + encodeURIComponent(bob.account) + '/app-data')).status,401);
 });

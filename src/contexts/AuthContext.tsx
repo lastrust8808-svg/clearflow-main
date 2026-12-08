@@ -1,5 +1,5 @@
 import { requestSecureEmailCode, confirmSecureEmailCode, revokeSecureSession } from '../services/secureEmailSession.service';
-import { isGoogleServerSession, restoreGoogleServerSession, logoutGoogleServerSession, googleRestoreSuppressed, setGoogleRestoreSuppressed, type GoogleServerSession } from '../services/googleSession.service';
+import { isGoogleServerSession, exchangeGoogleDriveCode, restoreGoogleServerSession, logoutGoogleServerSession, googleRestoreSuppressed, setGoogleRestoreSuppressed, type GoogleServerSession } from '../services/googleSession.service';
 import { setStorageAccessToken } from '../services/storageSession.service';
 import React, { createContext, useState, useEffect, useCallback, ReactNode, useRef } from 'react';
 import { AppData, Entity, User } from '../types/app.models';
@@ -198,6 +198,7 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   const initialDataLoaded = useRef(false);
   const googleAttemptRef = useRef(0);
   const googleCallbackPendingRef = useRef(false);
+  const driveReconnectRef = useRef<symbol | null>(null);
   const googleScriptPromiseRef = useRef<Promise<void> | null>(null);
   const clearflowLedgerDepositSyncRef = useRef(false);
   const GOOGLE_DRIVE_SCOPE =
@@ -485,11 +486,11 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
     // If conditions pass, it means a user has made a change.
     setSavingStatus('saving');
-    if (state.apiAccessToken) {
+    if (state.apiAccessToken && state.localAccountId?.startsWith('google:')) {
       debouncedSave(state.apiAccessToken, state.appData, googleAttemptRef.current);
     }
 
-    if (state.localAccountId && !state.apiAccessToken) {
+    if (state.localAccountId && (!state.apiAccessToken || state.localAccountId.startsWith('local:'))) {
       try {
         if (state.localAccountId.startsWith('local:')) saveLocalAuthAppData(state.localAccountId, state.appData);
         void saveAccountAppData(state.localAccountId, state.appData)
@@ -1482,6 +1483,7 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   };
 
   const logout = () => {
+    driveReconnectRef.current = null;
     googleAttemptRef.current++;
     googleCallbackPendingRef.current = false;
     setGoogleRestoreSuppressed(true);
@@ -1517,7 +1519,65 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   };
 
   const requestDriveAccess = async () => {
-    await startGoogleSignIn('returning');
+    const sessionToken = state.token;
+    const email = state.appData?.user.email;
+    if (state.status !== 'authenticated' || !sessionToken || !email ||
+        (!sessionToken.startsWith('cfg_') && !state.localAccountId?.startsWith('local:'))) {
+      setState(current => ({ ...current, authMessage: 'Sign in with a verified email before connecting Google Drive.' }));
+      return;
+    }
+    if (driveReconnectRef.current) return;
+    const attempt = googleAttemptRef.current;
+    const operation = Symbol('drive-reconnect');
+    driveReconnectRef.current = operation;
+    const controller = new AbortController();
+    const active = () => driveReconnectRef.current === operation && attempt === googleAttemptRef.current;
+    const finish = (message?: string, grant?: { accessToken: string; expiresIn: number }) => {
+      if (!active()) {
+        if (driveReconnectRef.current === operation) driveReconnectRef.current = null;
+        window.clearTimeout(timer);
+        controller.abort();
+        return;
+      }
+      driveReconnectRef.current = null;
+      window.clearTimeout(timer);
+      controller.abort();
+      setState(current => current.token !== sessionToken || current.status !== 'authenticated' ? current : ({
+        ...current,
+        ...(grant ? { apiAccessToken: grant.accessToken, driveAccessExpiresAt: Date.now() + grant.expiresIn * 1000 } : {}),
+        authMessage: message || null,
+      }));
+    };
+    const timer = window.setTimeout(() => finish('Google Drive connection timed out. Your ClearFlow workspace is still open.'), 60000);
+    setState(current => ({ ...current, authMessage: null }));
+    try {
+      if (!await ensureGoogleClients()) {
+        finish('Google Drive sign-in is not available. Your ClearFlow workspace is still open.');
+        return;
+      }
+      if (!active()) return;
+      const client = google.accounts.oauth2.initCodeClient({
+        client_id: getGoogleClientId(),
+        scope: GOOGLE_DRIVE_SCOPE,
+        ux_mode: 'popup',
+        include_granted_scopes: true,
+        login_hint: email,
+        callback: (response: any) => {
+          if (!active()) return;
+          if (response?.error || !response?.code) {
+            finish('Google Drive access was not granted. Your ClearFlow workspace is still open.');
+            return;
+          }
+          void exchangeGoogleDriveCode(response.code, sessionToken, email, controller.signal)
+            .then(grant => finish(undefined, grant))
+            .catch(error => finish(error instanceof Error ? error.message : 'Google Drive connection failed.'));
+        },
+        error_callback: () => finish('Google Drive connection was cancelled. Your ClearFlow workspace is still open.'),
+      });
+      client.requestCode();
+    } catch {
+      finish('Unable to connect Google Drive. Your ClearFlow workspace is still open.');
+    }
   };
 
   const continueGoogleOnboardingFallback = () => {
@@ -1544,7 +1604,7 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     verifyCredentialAuth,
     signInWithPassword,
     cancelCredentialAuth,
-    isLocalCredentialFlow: Boolean(state.localAccountId?.startsWith('local:') && !state.apiAccessToken),
+    isLocalCredentialFlow: Boolean(state.localAccountId?.startsWith('local:')),
     updateUser,
     updateEntities,
     updateCoreDataSnapshot,

@@ -1,4 +1,6 @@
 // Evaluate before route/service imports create database pools.
 import dotenv from 'dotenv';
-dotenv.config({ path: '.env.local' });
-dotenv.config();
+if (process.env.CLEARFLOW_ISOLATED_STAGING !== 'true') {
+  dotenv.config({ path: '.env.local' });
+  dotenv.config();
+}

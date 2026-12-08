@@ -1221,6 +1221,11 @@ export default function App({
       onActiveEntityChange={setActiveEntityId}
       hasDriveAccess={auth.hasDriveAccess}
     >
+      {auth.authMessage ? (
+        <div role="status" style={{ padding: '10px 14px', color: 'var(--cf-muted)', border: '1px solid var(--cf-border)', borderRadius: 10, marginBottom: 12 }}>
+          {auth.authMessage}
+        </div>
+      ) : null}
       <Suspense fallback={<WorkspaceSectionLoading title="Loading Workspace" />}>
         {renderSection()}
       </Suspense>

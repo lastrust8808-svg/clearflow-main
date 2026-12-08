@@ -48,3 +48,25 @@ export async function logoutGoogleServerSession(token?: string | null) {
   });
   if (!response.ok) throw new Error('Server logout unavailable.');
 }
+
+// Reconnect the optional Drive grant without replacing the ClearFlow session.
+export async function exchangeGoogleDriveCode(code: string, sessionToken: string, expectedEmail: string, signal?: AbortSignal) {
+  const response = await fetch(getApiBaseUrl() + '/api/auth/google/drive/exchange', {
+    method: 'POST', cache: 'no-store', signal,
+    headers: {
+      Authorization: 'Bearer ' + sessionToken,
+      'Content-Type': 'application/json',
+      'X-Requested-With': 'XMLHttpRequest',
+    },
+    body: JSON.stringify({ code, redirectUri: window.location.origin }),
+  });
+  const result = await response.json().catch(() => null);
+  if (!response.ok || !result?.success) throw new Error(result?.error || 'Google Drive connection failed.');
+  const expiresIn = Number(result.auth?.expiresIn);
+  if (result.session || typeof result.auth?.accessToken !== 'string' || !result.auth.accessToken ||
+      !Number.isFinite(expiresIn) || expiresIn <= 0 ||
+      result.profile?.email?.trim().toLowerCase() !== expectedEmail.trim().toLowerCase()) {
+    throw new Error('Google Drive returned an invalid or different account.');
+  }
+  return { accessToken: result.auth.accessToken as string, expiresIn };
+}

@@ -1,12 +1,15 @@
 import { lookupSession, lookupGoogleSession } from '../services/identityStore.js';
 
 // Fail-closed authorization for account-scoped storage.
-// Google access tokens are verified by Google on the server, not trusted as decoded client claims.
+// Provider access tokens are not ClearFlow sessions and cannot authorize durable records.
 export async function requireAccountAccess(req, res, next) {
   const accountId = req.params.accountId;
   const match = /^Bearer (\S+)$/i.exec(req.get('authorization') || '');
   if (!match) return res.status(401).json({ success: false, error: 'Authentication required.' });
   if (accountId && accountId.startsWith('local:')) {
+    if (!/^[A-Za-z0-9_-]{43}$/.test(match[1])) {
+      return res.status(401).json({ success: false, error: 'Secure email session required.' });
+    }
     try {
       const user = await lookupSession(match[1]);
       if (!user) return res.status(401).json({ success: false, error: 'Session expired.' });
@@ -37,29 +40,7 @@ export async function requireAccountAccess(req, res, next) {
       return res.status(503).json({ success: false, error: 'Session unavailable.' });
     }
   }
-  try {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 5000);
-    let response;
-    try {
-      response = await fetch('https://openidconnect.googleapis.com/v1/userinfo', {
-        headers: { Authorization: `Bearer ${match[1]}` },
-        signal: controller.signal,
-      });
-    } finally {
-      clearTimeout(timeout);
-    }
-    if (!response.ok) return res.status(401).json({ success: false, error: 'Invalid session.' });
-    const profile = await response.json();
-    if (!profile.email_verified || !profile.email ||
-        `google:${String(profile.email).trim().toLowerCase()}` !== accountId.toLowerCase()) {
-      return res.status(403).json({ success: false, error: 'Account access denied.' });
-    }
-    req.verifiedIdentity = { email: profile.email, subject: profile.sub };
-    return next();
-  } catch {
-    return res.status(503).json({ success: false, error: 'Identity verification unavailable.' });
-  }
+  return res.status(401).json({ success: false, error: 'ClearFlow Google session required.' });
 }
 export function requireInternalLedgerAuthorization(_req, res) {
   return res.status(403).json({ success: false, error: 'Internal ledger ingestion disabled pending service authentication.' });

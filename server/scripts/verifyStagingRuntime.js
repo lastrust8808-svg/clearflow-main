@@ -7,7 +7,7 @@ const url=process.env.CLEARFLOW_STAGING_DATABASE_URL;
 if(!url || new URL(url).pathname!=='/clearflow_staging') throw new Error('Isolated staging database required.');
 if((process.env.CLEARFLOW_AUTH_SECRET||'').length<32) throw new Error('Staging authentication secret required.');
 const db=new pg.Client({connectionString:url,connectionTimeoutMillis:10000});
-const users=['alice','bob'].map(name=>{const id=crypto.randomUUID();return{id,account:'local:'+id,email:`runtime-${name}-${id}@example.test`,token:crypto.randomBytes(32).toString('hex')};});
+const users=['alice','bob'].map(name=>{const id=crypto.randomUUID();return{id,account:'local:'+id,email:`runtime-${name}-${id}@example.test`,token:crypto.randomBytes(32).toString('base64url')};});
 const port=18081,base=`http://127.0.0.1:${port}`;
 let server,serverExit;
 async function stop(){if(server && server.exitCode===null && server.signalCode===null){server.kill('SIGTERM');await serverExit;}server=null;}
