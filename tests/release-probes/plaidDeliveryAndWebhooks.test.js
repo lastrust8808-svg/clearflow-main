@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { installGoogleSessionFixture } from '../helpers/googleSessionFixture.js';
 import express from 'express';
 import { PlaidApi } from 'plaid';
 import jwt from 'jsonwebtoken';
@@ -28,9 +29,7 @@ test('banking release boundaries: authorization, signed webhooks and delivery re
   });
   const {privateKey,publicKey}=generateKeyPairSync('ec',{namedCurve:'P-256'});
   stub('webhookVerificationKeyGet',async()=>({data:{key:publicKey.export({format:'jwk'})}}));
-  globalThis.fetch=async (url,options)=>String(url).startsWith('https://openidconnect.googleapis.com/')
-    ? {ok:true,json:async()=>({email:options.headers.Authorization.includes('alice')?'alice@example.com':'bob@example.com',email_verified:true})}
-    : originalFetch(url,options);
+  const fixture=installGoogleSessionFixture(t);
   const {default:router}=await import('../../server/routes/plaid.js');
   const {loadAccountPlaidVault}=await import('../../server/services/accountStorage.js');
   const {decryptJson}=await import('../../server/utils/secureVault.js');
@@ -38,7 +37,7 @@ test('banking release boundaries: authorization, signed webhooks and delivery re
   const server=app.listen(0,'127.0.0.1');await new Promise(resolve=>server.once('listening',resolve));
   t.after(async()=>{await new Promise(resolve=>server.close(resolve));for(const [name,fn]of originals)PlaidApi.prototype[name]=fn;globalThis.fetch=originalFetch;process.chdir(originalCwd);process.env=savedEnv;await rm(directory,{recursive:true,force:true});});
   const base=`http://127.0.0.1:${server.address().port}`;
-  const request=(user,route,body)=>originalFetch(base+route,{method:body?'POST':'GET',headers:{Authorization:'Bearer '+user,'x-clearflow-account-id':'google:'+user+'@example.com','Content-Type':'application/json'},...(body?{body:JSON.stringify(body)}:{})});
+  const request=(user,route,body)=>originalFetch(base+route,{method:body?'POST':'GET',headers:{Authorization:'Bearer '+fixture.token(user+'@example.com'),'x-clearflow-account-id':'google:'+user+'@example.com','Content-Type':'application/json'},...(body?{body:JSON.stringify(body)}:{})});
   const connect=async itemId=>assert.equal((await request('alice','/exchange_public_token',{userId:'google:alice@example.com',public_token:itemId})).status,200);
   await connect('alice-owned');
   await t.test('foreign callers cannot reach provider operations using a known item ID',async()=>{

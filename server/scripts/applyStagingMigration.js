@@ -17,6 +17,7 @@ try {
   const sql = readFileSync(new URL('../db/versions/001_storage_foundation.sql', import.meta.url), 'utf8');
   await client.query(sql);
   await client.query(readFileSync(new URL('../db/versions/002_plaid_items_and_legacy_records.sql', import.meta.url), 'utf8'));
+  await client.query(readFileSync(new URL('../db/versions/004_auth_identity_and_sessions.sql', import.meta.url), 'utf8'));
   const itemTable = await client.query("SELECT to_regclass('public.clearflow_plaid_items') AS name");
   if (!itemTable.rows[0]?.name) throw new Error('Plaid item table missing.');
   await client.query('BEGIN');
@@ -31,13 +32,14 @@ try {
     'clearflow_schema_migrations', 'clearflow_account_snapshots',
     'clearflow_account_records', 'clearflow_entity_memberships',
     'clearflow_b2b_deliveries', 'clearflow_plaid_items',
+    'clearflow_identity', 'clearflow_login_challenges', 'clearflow_login_sessions',
   ];
   const check = await client.query(`SELECT table_name FROM information_schema.tables
     WHERE table_schema='public' AND table_name = ANY($1::text[])`, [required]);
   const found = new Set(check.rows.map(row => row.table_name));
   const missingTables = required.filter(name => !found.has(name));
   if (missingTables.length) throw new Error('Migration verification failed: missing or inaccessible tables: ' + missingTables.join(', '));
-  const requiredVersions = ['001_storage_foundation', '002_plaid_items_and_legacy_records'];
+  const requiredVersions = ['001_storage_foundation', '002_plaid_items_and_legacy_records', '004_auth_identity_and_sessions'];
   const version = await client.query('SELECT version FROM public.clearflow_schema_migrations WHERE version = ANY($1::text[])', [requiredVersions]);
   const recordedVersions = new Set(version.rows.map(row => row.version));
   const missingVersions = requiredVersions.filter(name => !recordedVersions.has(name));
@@ -47,10 +49,12 @@ try {
   const names = new Set(columns.rows.map(row => `${row.table_name}.${row.column_name}`));
   for (const key of ['clearflow_account_snapshots.revision', 'clearflow_account_records.payload',
     'clearflow_entity_memberships.revoked_at', 'clearflow_b2b_deliveries.invoice_payload',
-    'clearflow_plaid_items.account_id', 'clearflow_plaid_items.encrypted_payload', 'clearflow_plaid_items.revision']) {
+    'clearflow_plaid_items.account_id', 'clearflow_plaid_items.encrypted_payload', 'clearflow_plaid_items.revision',
+    'clearflow_identity.email', 'clearflow_identity.disabled', 'clearflow_login_challenges.digest',
+    'clearflow_login_sessions.digest', 'clearflow_login_sessions.expires', 'clearflow_login_sessions.revoked']) {
     if (!names.has(key)) throw new Error(`Migration verification failed: ${key} missing.`);
   }
-  console.log('Staging migration applied and six required tables plus both migration versions verified.');
+  console.log('Staging migration applied and nine required tables plus three migration versions verified.');
 } finally {
   await client.end();
 }

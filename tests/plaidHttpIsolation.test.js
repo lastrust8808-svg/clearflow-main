@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { installGoogleSessionFixture } from './helpers/googleSessionFixture.js';
 import express from 'express';
 import { PlaidApi } from 'plaid';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -24,13 +25,7 @@ test('banking HTTP routes isolate two authenticated users and tolerate unavailab
   stub('accountsGet', async () => ({ data: { accounts: [{ account_id: 'bank-account', balances: {} }] } }));
   stub('authGet', async () => { if (authUnavailable) throw Object.assign(new Error('unsupported'), { response: { data: { error_code: 'PRODUCT_NOT_SUPPORTED' } } }); return { data: { accounts: [] } }; });
   stub('transactionsGet', async () => { transactionsCalls++; return { data: { transactions: [{ transaction_id: 'txn', amount: 25 }] } }; });
-  globalThis.fetch = async (url, options) => {
-    if (String(url).startsWith('https://openidconnect.googleapis.com/')) {
-      const email = options.headers.Authorization.includes('alice') ? 'alice@example.com' : 'bob@example.com';
-      return { ok: true, json: async () => ({ email, email_verified: true, sub: email }) };
-    }
-    return originalFetch(url, options);
-  };
+  const fixture = installGoogleSessionFixture(t);
   const { default: router } = await import('../server/routes/plaid.js');
   const app = express(); app.use(express.json()); app.use(router);
   const server = app.listen(0, '127.0.0.1');
@@ -42,7 +37,7 @@ test('banking HTTP routes isolate two authenticated users and tolerate unavailab
     process.env = savedEnv; await rm(directory, { recursive: true, force: true });
   });
   const request = (user, route, body) => originalFetch(`http://127.0.0.1:${server.address().port}${route}`, {
-    method: body ? 'POST' : 'GET', headers: { Authorization: `Bearer ${user}`, 'x-clearflow-account-id': `google:${user}@example.com`, 'Content-Type': 'application/json' },
+    method: body ? 'POST' : 'GET', headers: { Authorization: `Bearer ${fixture.token(user + '@example.com')}`, 'x-clearflow-account-id': `google:${user}@example.com`, 'Content-Type': 'application/json' },
     ...(body ? { body: JSON.stringify(body) } : {}),
   });
   assert.equal((await request('alice', '/exchange_public_token', { userId: 'google:alice@example.com', public_token: 'alice-item' })).status, 200);

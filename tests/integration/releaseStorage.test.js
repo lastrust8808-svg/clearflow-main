@@ -29,10 +29,9 @@ test('committed storage survives a new process; HTTP isolation, grants and sessi
     const output = execFileSync(process.execPath, ['server/scripts/applyStagingMigration.js'], {
       env: { ...process.env, CLEARFLOW_STAGING_DATABASE_URL: url }, encoding: 'utf8',
     });
-    assert.match(output, /six required tables plus both migration versions verified/);
+    assert.match(output, /nine required tables plus three migration versions verified/);
   }
-  const identity = await import('../../server/services/identityStore.js');
-  await identity.prepareAuth();
+  // A fresh staging migration must bootstrap every table required by startup.
   await checkProductionReadiness(readinessEnv);
   const { default: storage } = await import('../../server/routes/storage.js');
   const { default: b2b } = await import('../../server/routes/b2b.js');
@@ -42,7 +41,7 @@ test('committed storage survives a new process; HTTP isolation, grants and sessi
   t.after(() => new Promise(resolve => server.close(resolve)));
   const users = {};
   for (const name of ['alice', 'bob']) {
-    const id = crypto.randomUUID(), token = crypto.randomBytes(32).toString('hex');
+    const id = crypto.randomUUID(), token = crypto.randomBytes(32).toString('base64url');
     const digest = crypto.createHmac('sha256', process.env.CLEARFLOW_AUTH_SECRET).update(token).digest('hex');
     await client.query('INSERT INTO clearflow_identity(id,email) VALUES($1,$2)', [id, id + '@example.test']);
     await client.query("INSERT INTO clearflow_login_sessions(digest,user_id,expires) VALUES($1,$2,NOW()+INTERVAL '1 hour')", [digest,id]);

@@ -50,6 +50,8 @@ test('database-backed Google sessions isolate tenants, reject expired and revoke
   }
   assert.deepEqual(await auth(first.token, 'google:' + email), { allowed: true, code: 200 });
   assert.deepEqual(await auth(first.token, 'google:' + second), { allowed: false, code: 403 });
+  assert.deepEqual(await auth(first.token, 'local:' + first.user.id), { allowed: false, code: 401 });
+  assert.deepEqual(await auth('raw-google-token', 'google:' + email), { allowed: false, code: 401 });
   await revokeToken(first.token);
   assert.equal(await lookupGoogleSession(first.token), null);
   assert.deepEqual(await auth(first.token, 'google:' + email), { allowed: false, code: 401 });

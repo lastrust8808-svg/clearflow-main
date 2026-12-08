@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { installGoogleSessionFixture } from './helpers/googleSessionFixture.js';
 import { requireAccountAccess } from '../server/middleware/accountAuthorization.js';
 
 function response() {
@@ -17,35 +18,29 @@ async function verify(accountId, token) {
   return { allowed, res, req };
 }
 
-test('verified Google identity can access its own account, not another tenant', async t => {
-  const originalFetch = globalThis.fetch;
-  globalThis.fetch = async (_url, options) => {
-    const token = options.headers.Authorization.replace('Bearer ', '');
-    const email = token === 'alice-token' ? 'alice@example.com' : 'bob@example.com';
-    return { ok: true, json: async () => ({ email, email_verified: true, sub: 'mock-' + email }) };
-  };
-  t.after(() => { globalThis.fetch = originalFetch; });
-  assert.equal((await verify('google:alice@example.com', 'alice-token')).allowed, true);
-  const denied = await verify('google:bob@example.com', 'alice-token');
+test('verified Google session can access its own account, not another tenant', async t => {
+  const fixture = installGoogleSessionFixture(t);
+  const alice = fixture.token('alice@example.com');
+  const bob = fixture.token('bob@example.com');
+  assert.equal((await verify('google:alice@example.com', alice)).allowed, true);
+  const denied = await verify('google:bob@example.com', alice);
   assert.equal(denied.allowed, false);
   assert.equal(denied.res.statusCode, 403);
-  assert.equal((await verify('google:bob@example.com', 'bob-token')).allowed, true);
+  assert.equal((await verify('google:bob@example.com', bob)).allowed, true);
+  assert.equal((await verify('local:alice@example.com', alice)).res.statusCode, 401);
 });
 
-test('unverified Google email is denied even when account matches', async t => {
-  const originalFetch = globalThis.fetch;
-  globalThis.fetch = async () => ({ ok: true, json: async () => ({ email: 'alice@example.com', email_verified: false }) });
-  t.after(() => { globalThis.fetch = originalFetch; });
-  const denied = await verify('google:alice@example.com', 'alice-token');
+test('unknown ClearFlow Google session is denied even when an account exists', async t => {
+  installGoogleSessionFixture(t);
+  const denied = await verify('google:alice@example.com', 'cfg_' + 'z'.repeat(43));
   assert.equal(denied.allowed, false);
-  assert.equal(denied.res.statusCode, 403);
+  assert.equal(denied.res.statusCode, 401);
 });
 
-test('identity provider errors fail closed', async t => {
-  const originalFetch = globalThis.fetch;
-  globalThis.fetch = async () => { throw new Error('offline'); };
-  t.after(() => { globalThis.fetch = originalFetch; });
-  const denied = await verify('google:alice@example.com', 'alice-token');
+test('identity store errors fail closed', async t => {
+  const fixture = installGoogleSessionFixture(t);
+  fixture.setUnavailable(true);
+  const denied = await verify('google:alice@example.com', fixture.token('alice@example.com'));
   assert.equal(denied.allowed, false);
   assert.equal(denied.res.statusCode, 503);
 });

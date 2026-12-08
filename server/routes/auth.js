@@ -204,7 +204,10 @@ router.get('/status', async (req, res) => {
   });
 });
 
-router.post('/google/exchange', async (req, res) => {
+// Drive-only reconnection uses an existing ClearFlow session; it cannot issue
+// or replace a login cookie, switch the active account, or reopen a workspace.
+const googleExchange = (driveOnly = false) => async (req, res) => {
+  res.set('Cache-Control', 'no-store');
   const { code, redirectUri } = req.body || {};
   const requestMarker = req.get('X-Requested-With');
   const requestOrigin = req.get('origin');
@@ -254,6 +257,11 @@ router.post('/google/exchange', async (req, res) => {
   }
 
   try {
+    const existingToken = driveOnly ? readSessionBearer(req.get('authorization')) : null;
+    const existingUser = driveOnly ? await lookupSession(existingToken) : null;
+    if (driveOnly && !existingUser) {
+      return res.status(401).json({ success: false, error: 'Active ClearFlow session required.' });
+    }
     const tokenPayload = new URLSearchParams({
       code,
       client_id: googleClientId,
@@ -286,14 +294,32 @@ router.post('/google/exchange', async (req, res) => {
     if (!profile.email || profile.email_verified !== true) {
       return res.status(403).json({ success: false, error: 'Verified Google email required.' });
     }
-    if (!authConfigured()) {
-      return res.status(503).json({ success: false, error: 'Server-side authentication is not configured.' });
+    let session;
+    if (driveOnly) {
+      // Recheck after the provider round trip: logout or suspension may have
+      // occurred while Google was asking for consent.
+      const current = await lookupSession(existingToken);
+      if (!current || current.id !== existingUser.id) {
+        return res.status(401).json({ success: false, error: 'ClearFlow session expired.' });
+      }
+      if (current.email.trim().toLowerCase() !== profile.email.trim().toLowerCase()) {
+        return res.status(403).json({ success: false, error: 'Connect the Google account matching your current ClearFlow session.' });
+      }
+      const scopes = new Set(String(tokenData.scope || '').split(/\s+/));
+      if (!scopes.has('https://www.googleapis.com/auth/drive.appdata') ||
+          !scopes.has('https://www.googleapis.com/auth/drive.file')) {
+        return res.status(403).json({ success: false, error: 'Required Google Drive permissions were not granted.' });
+      }
+    } else {
+      if (!authConfigured()) {
+        return res.status(503).json({ success: false, error: 'Server-side authentication is not configured.' });
+      }
+      session = await issueGoogleSession(profile.email);
+      setGoogleSessionCookie(res, session);
     }
-    const session = await issueGoogleSession(profile.email);
-    setGoogleSessionCookie(res, session);
 
     return res.status(200).json({
-      session,
+      ...(session ? { session } : {}),
       success: true,
       auth: {
         accessToken: tokenData.access_token,
@@ -316,6 +342,8 @@ router.post('/google/exchange', async (req, res) => {
           : 'Google authorization exchange could not be completed.',
     });
   }
-});
+};
+router.post('/google/exchange', googleExchange());
+router.post('/google/drive/exchange', googleExchange(true));
 
 export default router;

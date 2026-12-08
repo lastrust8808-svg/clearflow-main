@@ -19,7 +19,7 @@ export function productionDatabaseTargets(env = process.env) {
   if (!storage || !auth || (env.CLEARFLOW_AUTH_SECRET || '').trim().length < 32) {
     throw new Error('Production requires durable storage and authentication database configuration and an authentication secret of at least 32 characters.');
   }
-  return [{url:storage,tables:storageTables},{url:auth,tables:authTables},
+  return [{url:storage,tables:storageTables,versions:['001_storage_foundation','002_plaid_items_and_legacy_records']},{url:auth,tables:['clearflow_schema_migrations',...authTables],versions:['004_auth_identity_and_sessions']},
     ...(env.CLEARFLOW_OWNER_DATABASE_URL ? [{url:env.CLEARFLOW_OWNER_DATABASE_URL,tables:ownerTables}] : [])];
 }
 export async function checkProductionReadiness(env = process.env) {
@@ -36,9 +36,9 @@ export async function checkProductionReadiness(env = process.env) {
       for(const table of target.tables) for(const column of requiredColumns[table] || []) {
         if(!found.has(`${table}.${column}`)) throw new Error('Required production database columns are missing.');
       }
-      if(target.tables.includes('clearflow_schema_migrations')) {
-        const versions=await client.query('SELECT version FROM public.clearflow_schema_migrations WHERE version=ANY($1::text[])', [['001_storage_foundation','002_plaid_items_and_legacy_records']]);
-        if(versions.rowCount!==2) throw new Error('Required production migrations are not recorded.');
+      if(target.versions) {
+        const versions=await client.query('SELECT version FROM public.clearflow_schema_migrations WHERE version=ANY($1::text[])', [target.versions]);
+        if(versions.rowCount!==target.versions.length) throw new Error('Required production migrations are not recorded.');
       }
 
     } finally { await client.end(); }
