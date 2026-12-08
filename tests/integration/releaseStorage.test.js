@@ -145,7 +145,11 @@ test('committed storage survives a new process; HTTP isolation, grants and sessi
     console.log('fresh-process retention passed'); process.exit(0);
   `, alice.account,item.itemId], { encoding: 'utf8', timeout: 20000 });
   assert.match(child, /retention passed/);
-  await identity.revokeToken(alice.token); assert.equal((await req(alice,workspace)).status, 401);
+  const { revokeToken } = await import('../../server/services/identityStore.js');
+  await revokeToken(alice.token);
+  assert.equal((await req(alice,workspace)).status, 401);
+  assert.equal((await req(alice,workspace,'PUT',{user:{id:alice.id},retained:'revoked-write'})).status,401);
+  assert.equal((await req(alice,file+'/document')).status,401);
   await client.query("UPDATE clearflow_login_sessions SET expires=NOW()-INTERVAL '1 second' WHERE user_id=$1", [bob.id]);
   assert.equal((await req(bob,'/storage/accounts/' + encodeURIComponent(bob.account) + '/app-data')).status,401);
 });
