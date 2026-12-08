@@ -102,3 +102,32 @@ test('authenticated browser bearer reaches real route boundaries without crossin
     assert.equal((await get(path, a.token, aId, method)).status, 401);
   }
 });
+
+test('real identity HTTP endpoint verifies Google and email sessions and revokes them on logout', async t => {
+  const express = (await import('express')).default;
+  const { default: authRouter } = await import('../../server/routes/auth.js');
+  const { issueChallenge, exchangeChallenge } = await import('../../server/services/identityStore.js');
+  const app = express();
+  app.use('/api/auth', authRouter);
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise(resolve => server.once('listening', resolve));
+  t.after(() => server.close());
+  const base = 'http://127.0.0.1:' + server.address().port + '/api/auth/session';
+  const google = await issueGoogleSession('verify-' + crypto.randomUUID() + '@example.test');
+  const email = 'email-' + crypto.randomUUID() + '@example.test';
+  let code;
+  await issueChallenge(email, async (_email, issued) => { code = issued; });
+  const local = await exchangeChallenge(email, code);
+  const request = (path, token, method = 'GET') => fetch(base + path, {
+    method, headers: token ? { Authorization: 'Bearer ' + token } : {},
+  });
+  assert.equal((await request('/me')).status, 401);
+  for (const session of [google, local]) {
+    const verified = await request('/me', session.token);
+    assert.equal(verified.status, 200);
+    assert.equal(verified.headers.get('cache-control'), 'no-store');
+    assert.deepEqual((await verified.json()).user, session.user);
+    assert.equal((await request('/logout', session.token, 'POST')).status, 200);
+    assert.equal((await request('/me', session.token)).status, 401);
+  }
+});

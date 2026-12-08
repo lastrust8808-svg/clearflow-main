@@ -166,10 +166,15 @@ router.post('/session/email/verify', async (req, res) => {
     return res.status(503).json({ success: false, error: 'Sign-in unavailable.' });
   }
 });
+// Shared parser for identity verification and revocation; reject malformed headers.
+export function readSessionBearer(header) {
+  return /^Bearer ((?:cfg_)?[A-Za-z0-9_-]{43})$/i.exec(header || '')?.[1];
+}
+
 router.get('/session/me', async (req, res) => {
   res.set('Cache-Control', 'no-store');
   try {
-    const token = /^Bearer (\\S+)$/i.exec(req.get('authorization') || '')?.[1];
+    const token = readSessionBearer(req.get('authorization'));
     const user = await lookupSession(token);
     return user ? res.json({ success: true, user }) :
       res.status(401).json({ success: false, error: 'Session expired.' });
@@ -179,7 +184,7 @@ router.get('/session/me', async (req, res) => {
 });
 router.post('/session/logout', async (req, res) => {
   try {
-    const token = /^Bearer (\\S+)$/i.exec(req.get('authorization') || '')?.[1];
+    const token = readSessionBearer(req.get('authorization'));
     await revokeToken(token);
     return res.json({ success: true });
   } catch {
