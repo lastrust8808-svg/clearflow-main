@@ -1,5 +1,5 @@
 import pg from 'pg';
-const storageTables = ['clearflow_schema_migrations','clearflow_account_snapshots','clearflow_account_records','clearflow_entity_memberships','clearflow_b2b_deliveries','clearflow_plaid_items'];
+const storageTables = ['clearflow_schema_migrations','clearflow_account_snapshots','clearflow_account_records','clearflow_entity_memberships','clearflow_b2b_deliveries','clearflow_plaid_items','erp_operation_jobs'];
 const authTables = ['clearflow_identity','clearflow_login_challenges','clearflow_login_sessions'];
 const ownerTables = ['clearflow_owner_workspaces','clearflow_owner_audit_log','clearflow_owner_provider_events'];
 const requiredColumns = {
@@ -8,6 +8,7 @@ const requiredColumns = {
   clearflow_entity_memberships: ['account_id','entity_id','permission','revoked_at'],
   clearflow_b2b_deliveries: ['delivery_id','invoice_payload','payer_entity_id'],
   clearflow_plaid_items: ['item_id','account_id','encrypted_payload','revision'],
+  erp_operation_jobs: ['id','tenant_id','actor_id','operation','idempotency_key','payload_sha256','payload','status','created_at','dispatch_started_at'],
   clearflow_identity: ['id','email','disabled'],
   clearflow_login_challenges: ['email','digest','expires','attempts'],
   clearflow_login_sessions: ['digest','user_id','expires','revoked'],
@@ -19,7 +20,7 @@ export function productionDatabaseTargets(env = process.env) {
   if (!storage || !auth || (env.CLEARFLOW_AUTH_SECRET || '').trim().length < 32) {
     throw new Error('Production requires durable storage and authentication database configuration and an authentication secret of at least 32 characters.');
   }
-  return [{url:storage,tables:storageTables,versions:['001_storage_foundation','002_plaid_items_and_legacy_records']},{url:auth,tables:['clearflow_schema_migrations',...authTables],versions:['004_auth_identity_and_sessions']},
+  return [{url:storage,tables:storageTables,versions:['001_storage_foundation','002_plaid_items_and_legacy_records','005_erp_operation_jobs']},{url:auth,tables:['clearflow_schema_migrations',...authTables],versions:['004_auth_identity_and_sessions']},
     ...(env.CLEARFLOW_OWNER_DATABASE_URL ? [{url:env.CLEARFLOW_OWNER_DATABASE_URL,tables:ownerTables}] : [])];
 }
 export async function checkProductionReadiness(env = process.env) {

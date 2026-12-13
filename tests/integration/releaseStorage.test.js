@@ -29,14 +29,15 @@ test('committed storage survives a new process; HTTP isolation, grants and sessi
     const output = execFileSync(process.execPath, ['server/scripts/applyStagingMigration.js'], {
       env: { ...process.env, CLEARFLOW_STAGING_DATABASE_URL: url }, encoding: 'utf8',
     });
-    assert.match(output, /nine required tables plus three migration versions verified/);
+    assert.match(output, /ten required tables plus four migration versions verified/);
   }
   // A fresh staging migration must bootstrap every table required by startup.
   await checkProductionReadiness(readinessEnv);
   const { default: storage } = await import('../../server/routes/storage.js');
   const { default: b2b } = await import('../../server/routes/b2b.js');
   const { default: plaid } = await import('../../server/routes/plaid.js');
-  const app = express(); app.use(express.json()); app.use('/storage', storage); app.use('/b2b', b2b); app.use('/plaid', plaid);
+  const { default: erp } = await import('../../server/routes/erp.js');
+  const app = express(); app.use(express.json()); app.use('/storage', storage); app.use('/b2b', b2b); app.use('/plaid', plaid); app.use('/erp', erp);
   const server = app.listen(0, '127.0.0.1'); await new Promise(resolve => server.once('listening', resolve));
   t.after(() => new Promise(resolve => server.close(resolve)));
   const users = {};
@@ -145,6 +146,23 @@ test('committed storage survives a new process; HTTP isolation, grants and sessi
     console.log('fresh-process retention passed'); process.exit(0);
   `, alice.account,item.itemId], { encoding: 'utf8', timeout: 20000 });
   assert.match(child, /retention passed/);
+  // Leave a real, authorized queued ERP reservation for the following full
+  // database backup/restore fixture. It must not be represented as delivered.
+  const backupInvoice = { id: 'backup-invoice-' + crypto.randomUUID(), entityId: 'backup-entity-' + crypto.randomUUID(),
+    invoiceNumber: 'INV-BACKUP', totalAmount: 25 };
+  const savedWorkspace = await (await req(alice, workspace)).json();
+  assert.equal((await req(alice, workspace, 'PUT', {
+    ...savedWorkspace.appData, coreDataSnapshot: {
+      ...savedWorkspace.appData.coreDataSnapshot, invoices: [backupInvoice],
+    },
+  }, { 'If-Match': savedWorkspace.version })).status, 200);
+  await client.query("INSERT INTO clearflow_entity_memberships(account_id,entity_id,permission,granted_by) VALUES($1,$2,'invoice_create','ci-fixture')",
+    [alice.account, backupInvoice.entityId]);
+  const backedUp = await req(alice, '/erp/invoice-exports', 'POST', {
+    invoiceId: backupInvoice.id, entityId: backupInvoice.entityId, invoiceNumber: backupInvoice.invoiceNumber,
+  }, { 'x-clearflow-account-id': alice.account });
+  assert.equal(backedUp.status, 201);
+  assert.equal((await backedUp.json()).job.status, 'queued');
   const { revokeToken } = await import('../../server/services/identityStore.js');
   await revokeToken(alice.token);
   assert.equal((await req(alice,workspace)).status, 401);

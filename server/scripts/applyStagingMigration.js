@@ -18,6 +18,7 @@ try {
   await client.query(sql);
   await client.query(readFileSync(new URL('../db/versions/002_plaid_items_and_legacy_records.sql', import.meta.url), 'utf8'));
   await client.query(readFileSync(new URL('../db/versions/004_auth_identity_and_sessions.sql', import.meta.url), 'utf8'));
+  await client.query(readFileSync(new URL('../db/versions/005_erp_operation_jobs.sql', import.meta.url), 'utf8'));
   const itemTable = await client.query("SELECT to_regclass('public.clearflow_plaid_items') AS name");
   if (!itemTable.rows[0]?.name) throw new Error('Plaid item table missing.');
   await client.query('BEGIN');
@@ -32,14 +33,14 @@ try {
     'clearflow_schema_migrations', 'clearflow_account_snapshots',
     'clearflow_account_records', 'clearflow_entity_memberships',
     'clearflow_b2b_deliveries', 'clearflow_plaid_items',
-    'clearflow_identity', 'clearflow_login_challenges', 'clearflow_login_sessions',
+    'clearflow_identity', 'clearflow_login_challenges', 'clearflow_login_sessions', 'erp_operation_jobs',
   ];
   const check = await client.query(`SELECT table_name FROM information_schema.tables
     WHERE table_schema='public' AND table_name = ANY($1::text[])`, [required]);
   const found = new Set(check.rows.map(row => row.table_name));
   const missingTables = required.filter(name => !found.has(name));
   if (missingTables.length) throw new Error('Migration verification failed: missing or inaccessible tables: ' + missingTables.join(', '));
-  const requiredVersions = ['001_storage_foundation', '002_plaid_items_and_legacy_records', '004_auth_identity_and_sessions'];
+  const requiredVersions = ['001_storage_foundation', '002_plaid_items_and_legacy_records', '004_auth_identity_and_sessions', '005_erp_operation_jobs'];
   const version = await client.query('SELECT version FROM public.clearflow_schema_migrations WHERE version = ANY($1::text[])', [requiredVersions]);
   const recordedVersions = new Set(version.rows.map(row => row.version));
   const missingVersions = requiredVersions.filter(name => !recordedVersions.has(name));
@@ -51,10 +52,13 @@ try {
     'clearflow_entity_memberships.revoked_at', 'clearflow_b2b_deliveries.invoice_payload',
     'clearflow_plaid_items.account_id', 'clearflow_plaid_items.encrypted_payload', 'clearflow_plaid_items.revision',
     'clearflow_identity.email', 'clearflow_identity.disabled', 'clearflow_login_challenges.digest',
-    'clearflow_login_sessions.digest', 'clearflow_login_sessions.expires', 'clearflow_login_sessions.revoked']) {
+    'clearflow_login_sessions.digest', 'clearflow_login_sessions.expires', 'clearflow_login_sessions.revoked',
+    'erp_operation_jobs.tenant_id', 'erp_operation_jobs.actor_id', 'erp_operation_jobs.operation',
+    'erp_operation_jobs.idempotency_key', 'erp_operation_jobs.payload_sha256', 'erp_operation_jobs.payload',
+    'erp_operation_jobs.status', 'erp_operation_jobs.dispatch_started_at']) {
     if (!names.has(key)) throw new Error(`Migration verification failed: ${key} missing.`);
   }
-  console.log('Staging migration applied and nine required tables plus three migration versions verified.');
+  console.log('Staging migration applied and ten required tables plus four migration versions verified.');
 } finally {
   await client.end();
 }

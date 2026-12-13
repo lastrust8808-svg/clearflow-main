@@ -28,7 +28,7 @@ try {
   await from.connect(); await to.connect();
   assert.equal((await to.query("SELECT COUNT(*)::int AS n FROM pg_tables WHERE schemaname='public'")).rows[0].n, 0, 'Restore target must be empty; no existing data is removed.');
   const tables = (await from.query("SELECT tablename FROM pg_tables WHERE schemaname='public' ORDER BY tablename")).rows.map(r => r.tablename);
-  for (const required of ['clearflow_account_snapshots','clearflow_account_records','clearflow_entity_memberships','clearflow_b2b_deliveries','clearflow_plaid_items','clearflow_login_sessions']) assert.ok(tables.includes(required), required);
+  for (const required of ['clearflow_account_snapshots','clearflow_account_records','clearflow_entity_memberships','clearflow_b2b_deliveries','clearflow_plaid_items','clearflow_login_sessions','erp_operation_jobs']) assert.ok(tables.includes(required), required);
   const snapshot = async client => {
     const result = {};
     for (const table of tables) result[table] = (await client.query(`SELECT row_to_json(t) AS row FROM public.${quote(table)} t`)).rows.map(r => canonical(r.row)).sort();
@@ -36,6 +36,7 @@ try {
   };
   const before = await snapshot(from);
   assert.ok(before.clearflow_plaid_items.length > 0, 'Seeded encrypted records required.');
+  assert.ok(before.erp_operation_jobs.length > 0, 'Seeded committed ERP reservations required.');
   const backup = runPg('pg_dump', ['--format=custom','--no-owner','--no-privileges'], source);
   runPg('pg_restore', ['--exit-on-error','--no-owner','--no-privileges','--dbname',target.pathname.slice(1)], target, backup);
   assert.deepEqual(await snapshot(to), before, 'Every public table and retained record must match.');

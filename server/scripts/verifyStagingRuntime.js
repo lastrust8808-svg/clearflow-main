@@ -22,7 +22,7 @@ async function start(){
  }
  throw new Error('Staging HTTP health did not become ready.');
 }
-function request(user,path,method='GET',body){return fetch(base+path,{method,headers:{...(user?{Authorization:'Bearer '+user.token}:{}),'Content-Type':'application/json'},...(body?{body:JSON.stringify(body)}:{})});}
+function request(user,path,method='GET',body){return fetch(base+path,{method,headers:{...(user?{Authorization:'Bearer '+user.token,'x-clearflow-account-id':user.account}:{}),'Content-Type':'application/json'},...(body?{body:JSON.stringify(body)}:{})});}
 let connected=false;
 try{
  await db.connect();connected=true;
@@ -32,20 +32,35 @@ try{
   await db.query("INSERT INTO clearflow_login_sessions(digest,user_id,expires) VALUES($1,$2,NOW()+INTERVAL '1 hour')",[digest,user.id]);
  }
  const [alice,bob]=users,path='/api/storage/accounts/'+encodeURIComponent(alice.account)+'/app-data';
+ const invoice={id:'runtime-invoice-'+crypto.randomUUID(),entityId:'runtime-entity-'+crypto.randomUUID(),invoiceNumber:'INV-RESTART',totalAmount:25};
+ const exportBody={invoiceId:invoice.id,entityId:invoice.entityId,invoiceNumber:invoice.invoiceNumber};
+ await db.query("INSERT INTO clearflow_entity_memberships(account_id,entity_id,permission,granted_by) VALUES($1,$2,'invoice_create','runtime-fixture')",[alice.account,invoice.entityId]);
  await start();
  assert.equal((await request(null,path)).status,401);
- const saved=await request(alice,path,'PUT',{user:{id:alice.id},retained:'staging-restart-evidence'});assert.equal(saved.status,200);
+ const saved=await request(alice,path,'PUT',{user:{id:alice.id},retained:'staging-restart-evidence',coreDataSnapshot:{invoices:[invoice]}});assert.equal(saved.status,200);
  assert.equal((await request(bob,path)).status,403);
  assert.equal((await request(bob,path,'PUT',{user:{id:bob.id},retained:'foreign-overwrite'})).status,403);
+ const reserved=await request(alice,'/api/erp/invoice-exports','POST',exportBody);
+ assert.equal(reserved.status,201);
+ const job=(await reserved.json()).job;
+ assert.equal(job.status,'queued');assert.equal(job.durable,true);
+ assert.equal((await request(bob,'/api/erp/invoice-exports','POST',exportBody)).status,403);
  await stop();await start();
+ const replay=await request(alice,'/api/erp/invoice-exports','POST',exportBody);
+ assert.equal(replay.status,200);assert.equal((await replay.json()).job.id,job.id);
+ assert.equal((await (await request(alice,'/api/erp/ops-status')).json()).counts.invoiceExports,1);
+ assert.equal((await (await request(bob,'/api/erp/ops-status')).json()).counts.invoiceExports,0);
  const retained=await request(alice,path);assert.equal(retained.status,200);
  assert.equal((await retained.json()).appData.retained,'staging-restart-evidence');
  await db.query('UPDATE clearflow_login_sessions SET revoked=TRUE WHERE user_id=$1',[alice.id]);
  assert.ok([401,403].includes((await request(alice,path)).status));
- console.log('STAGING_RUNTIME_PASS: production health, authenticated save, foreign read/write denial, committed restart retention, and session revocation verified.');
+ assert.equal((await request(alice,'/api/erp/invoice-exports','POST',exportBody)).status,401);
+ console.log('STAGING_RUNTIME_PASS: production health, authenticated save, foreign read/write denial, committed workspace and ERP reservation restart retention, and session revocation verified.');
 }finally{
  await stop();
  if(connected){
+  await db.query('DELETE FROM erp_operation_jobs WHERE tenant_id=ANY($1::text[])',[users.map(u=>u.account)]);
+  await db.query('DELETE FROM clearflow_entity_memberships WHERE account_id=ANY($1::text[])',[users.map(u=>u.account)]);
   await db.query('DELETE FROM clearflow_account_snapshots WHERE account_id=ANY($1::text[])',[users.map(u=>u.account)]);
   await db.query('DELETE FROM clearflow_login_sessions WHERE user_id=ANY($1::uuid[])',[users.map(u=>u.id)]);
   await db.query('DELETE FROM clearflow_identity WHERE id=ANY($1::uuid[])',[users.map(u=>u.id)]);

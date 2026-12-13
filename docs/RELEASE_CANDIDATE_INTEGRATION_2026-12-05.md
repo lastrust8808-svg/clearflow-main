@@ -50,3 +50,10 @@ adapters and completion evidence are integrated. No live side effects are
 enabled by this change. The proposed ERP schema is exercised in a named
 loopback disposable PostgreSQL CI fixture; the hosted migration remains
 unapproved and unverified.
+
+The follow-up versioned migration 005 uses the independently tested ERP schema,
+requires the tenant/idempotency and claim constraints before recording the
+version, and is included in the staging runner and production readiness check.
+Disposable CI runs the migration twice and verifies committed ERP reservation
+retention through an actual server process restart. No hosted migration is
+performed by this branch update.
