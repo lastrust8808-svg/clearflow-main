@@ -31,3 +31,22 @@ durable recovery; obtain authorized isolated hosted staging; verify actual
 Google login and session restoration in browser; validate tenant/entity
 permissions, provider sandbox behavior, delivery and billing without initiating
 payments; independently approve production changes and exact deployment.
+
+## December 13 — ERP HTTP reservation slice
+
+Invoice export now requires a verified ClearFlow session, an unrevoked
+server-provisioned invoice issuer grant and an invoice in that account's saved
+snapshot. The grant and snapshot are locked while the existing reservation
+primitive commits. Same saved revision retries return the original durable
+queued job. Status counts are scoped to the authenticated account and actor.
+This is reservation evidence, not a completed export or worker dispatch.
+Owner-workspace-only invoices need a separately verified authoritative adapter.
+
+The browser no longer invents successful ERP receipts on HTTP/network failure.
+Queued delivery is not sent; reconciliation completion requires a durable
+processed receipt. Legacy unbound SMTP, settlement dispatch, statement import
+and reconciliation-close routes now fail closed until their authorized runtime
+adapters and completion evidence are integrated. No live side effects are
+enabled by this change. The proposed ERP schema is exercised in a named
+loopback disposable PostgreSQL CI fixture; the hosted migration remains
+unapproved and unverified.

@@ -1,14 +1,16 @@
 import { getApiBaseUrl } from './runtimeConfig.service';
+import { bankingSession } from './storageSession.service';
 
-type OperationStatus = 'queued' | 'processed' | 'sent' | 'fallback_required';
+type OperationStatus = 'queued' | 'processing' | 'failed' | 'outcome_unknown' | 'processed' | 'sent' | 'fallback_required';
 
 interface DeliveryQueueResponse {
-  success: boolean;
+  success: true;
   job: {
     id: string;
     status: OperationStatus;
     queuedAt: string;
     operation: 'send' | 'export';
+    durable: true;
     sentAt?: string;
     deliveryChannel?: 'smtp' | 'manual' | 'internal';
     fallbackReason?: string | null;
@@ -16,27 +18,36 @@ interface DeliveryQueueResponse {
 }
 
 interface StatementImportResponse {
-  success: boolean;
-  importJob: {
-    id: string;
-    status: OperationStatus;
-    importedAt: string;
-  };
+  success: true;
+  importJob: { id: string; status: OperationStatus; importedAt: string; durable: true };
 }
 
 interface ReconciliationCloseResponse {
-  success: boolean;
-  closeJob: {
-    id: string;
-    status: OperationStatus;
-    closedAt: string;
-  };
+  success: true;
+  closeJob: { id: string; status: OperationStatus; closedAt: string; durable: true };
 }
 
-const ERP_API_BASE = getApiBaseUrl();
+function validReceipt(job: any, timestamp: string) {
+  return job?.durable === true &&
+    typeof job.id === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(job.id) &&
+    typeof job[timestamp] === 'string' && Number.isFinite(Date.parse(job[timestamp]));
+}
 
-function buildLocalId(prefix: string) {
-  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+// Only authenticated server receipts can establish an accepted job. Never
+// turn an offline request, authorization failure or malformed response into
+// an apparently successful accounting operation.
+async function requestOperation(path: string, payload: unknown) {
+  const { headers } = bankingSession();
+  const response = await fetch(getApiBaseUrl() + '/api/erp' + path, {
+    method: 'POST',
+    headers: { ...headers, 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+    cache: 'no-store',
+  });
+  if (!response.ok) throw new Error('ERP request was not accepted. Verify your session, permissions and server availability.');
+  const result = await response.json();
+  if (result?.success !== true) throw new Error('ERP server did not confirm this operation.');
+  return result;
 }
 
 export async function queueInvoiceDelivery(payload: {
@@ -53,64 +64,29 @@ export async function queueInvoiceDelivery(payload: {
   attachmentFileName?: string;
   attachmentHtml?: string;
   replyTo?: string;
-}) {
-  try {
-    const response = await fetch(`${ERP_API_BASE}/api/erp/invoice-deliveries`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(payload),
-    });
-
-    if (!response.ok) {
-      throw new Error('Failed to queue invoice delivery.');
-    }
-
-    return (await response.json()) as DeliveryQueueResponse;
-  } catch {
-    return {
-      success: true,
-      job: {
-        id: buildLocalId('delivery'),
-        status: 'queued' as const,
-        queuedAt: new Date().toISOString(),
-        operation: 'send' as const,
-      },
-    };
+}): Promise<DeliveryQueueResponse> {
+  const result = await requestOperation('/invoice-deliveries', payload);
+  if (!validReceipt(result.job, 'queuedAt') || result.job.operation !== 'send' ||
+      !['queued', 'processing', 'sent', 'fallback_required'].includes(result.job.status)) {
+    throw new Error('Invoice delivery receipt could not be verified.');
   }
+  if (result.job.status === 'sent' && !validReceipt(result.job, 'sentAt')) {
+    throw new Error('Invoice delivery completion could not be verified.');
+  }
+  return result;
 }
 
 export async function queueInvoiceExport(payload: {
   invoiceId: string;
   entityId: string;
   invoiceNumber: string;
-}) {
-  try {
-    const response = await fetch(`${ERP_API_BASE}/api/erp/invoice-exports`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(payload),
-    });
-
-    if (!response.ok) {
-      throw new Error('Failed to queue invoice export.');
-    }
-
-    return (await response.json()) as DeliveryQueueResponse;
-  } catch {
-    return {
-      success: true,
-      job: {
-        id: buildLocalId('export'),
-        status: 'queued' as const,
-        queuedAt: new Date().toISOString(),
-        operation: 'export' as const,
-      },
-    };
+}): Promise<DeliveryQueueResponse> {
+  const result = await requestOperation('/invoice-exports', payload);
+  if (!validReceipt(result.job, 'queuedAt') || result.job.operation !== 'export' ||
+      !['queued', 'processing'].includes(result.job.status)) {
+    throw new Error('Invoice export reservation could not be verified.');
   }
+  return result;
 }
 
 export async function importReconciliationStatement(payload: {
@@ -119,66 +95,22 @@ export async function importReconciliationStatement(payload: {
   statementEndingBalance: number;
   statementFileName: string;
   exceptionNotes: string;
-}) {
-  try {
-    const response = await fetch(
-      `${ERP_API_BASE}/api/erp/reconciliations/${payload.reconciliationId}/statement-import`,
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify(payload),
-      }
-    );
-
-    if (!response.ok) {
-      throw new Error('Failed to import reconciliation statement.');
-    }
-
-    return (await response.json()) as StatementImportResponse;
-  } catch {
-    return {
-      success: true,
-      importJob: {
-        id: buildLocalId('statement-import'),
-        status: 'processed' as const,
-        importedAt: new Date().toISOString(),
-      },
-    };
+}): Promise<StatementImportResponse> {
+  const result = await requestOperation('/reconciliations/' + encodeURIComponent(payload.reconciliationId) + '/statement-import', payload);
+  if (!validReceipt(result.importJob, 'importedAt') || result.importJob.status !== 'processed') {
+    throw new Error('Statement import completion could not be verified.');
   }
+  return result;
 }
 
 export async function closeReconciliationJob(payload: {
   reconciliationId: string;
   closeSummary: string;
   exceptionNotes?: string;
-}) {
-  try {
-    const response = await fetch(
-      `${ERP_API_BASE}/api/erp/reconciliations/${payload.reconciliationId}/close`,
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify(payload),
-      }
-    );
-
-    if (!response.ok) {
-      throw new Error('Failed to close reconciliation.');
-    }
-
-    return (await response.json()) as ReconciliationCloseResponse;
-  } catch {
-    return {
-      success: true,
-      closeJob: {
-        id: buildLocalId('reconciliation-close'),
-        status: 'processed' as const,
-        closedAt: new Date().toISOString(),
-      },
-    };
+}): Promise<ReconciliationCloseResponse> {
+  const result = await requestOperation('/reconciliations/' + encodeURIComponent(payload.reconciliationId) + '/close', payload);
+  if (!validReceipt(result.closeJob, 'closedAt') || result.closeJob.status !== 'processed') {
+    throw new Error('Reconciliation completion could not be verified.');
   }
+  return result;
 }

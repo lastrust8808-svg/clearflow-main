@@ -7224,7 +7224,7 @@ ${profile.arbitrationProcedureNotes || vendor.notes || 'Insert the actual clause
       workspaceSettings: data.workspaceSettings,
     });
     const needsPacketDocument = invoice.deliveryMethod !== 'internal_user';
-    const exportDocumentId = needsPacketDocument ? `doc-export-${invoiceId}-${Date.now()}` : null;
+    let exportDocumentId: string | null = null;
     const attachmentFileName = emailPayload.attachmentFileName || buildInvoicePacketFileName(invoice);
 
     let deliveryResponse:
@@ -7247,7 +7247,7 @@ ${profile.arbitrationProcedureNotes || vendor.notes || 'Insert the actual clause
       deliveryNotes = `Internal ClearFlow delivery queued for ${
         invoice.internalDeliveryTarget || 'member'
       }.`;
-      deliveryStatus = 'sent';
+      deliveryStatus = deliveryResponse.job.status === 'sent' ? 'sent' : 'ready_to_send';
     } else if (invoice.deliveryMethod === 'email' && recipientEmail) {
       deliveryResponse = await queueInvoiceDelivery({
         invoiceId: invoice.id,
@@ -7267,6 +7267,9 @@ ${profile.arbitrationProcedureNotes || vendor.notes || 'Insert the actual clause
       if (deliveryResponse.job.status === 'sent') {
         deliveryNotes = `Invoice emailed directly to ${recipientEmail} as ${emailPayload.fromName} from the configured ClearFlow billing mailbox.`;
         deliveryStatus = 'sent';
+      } else if (deliveryResponse.job.status === 'queued' || deliveryResponse.job.status === 'processing') {
+        deliveryNotes = 'Invoice delivery is reserved, but delivery has not been verified.';
+        deliveryStatus = 'ready_to_send';
       } else {
         exportResponse = await queueInvoiceExport({
           invoiceId: invoice.id,
@@ -7319,6 +7322,8 @@ ${profile.arbitrationProcedureNotes || vendor.notes || 'Insert the actual clause
           : `${packetDownload.fileName} downloaded for manual invoice delivery.`;
     }
 
+    // Only record an export document when a real local packet exists.
+    exportDocumentId = needsPacketDocument && packetDownload ? `doc-export-${invoiceId}-${Date.now()}` : null;
     setData((prev) => ({
       ...prev,
       invoices: prev.invoices.map((invoice) =>
@@ -7332,7 +7337,7 @@ ${profile.arbitrationProcedureNotes || vendor.notes || 'Insert the actual clause
                 deliveryStatus === 'sent' ? new Date().toISOString() : invoice.sentAt,
               deliveryJobId: deliveryResponse?.job.id || invoice.deliveryJobId,
               exportJobId: exportResponse?.job.id || invoice.exportJobId,
-              exportedAt: needsPacketDocument ? new Date().toISOString() : invoice.exportedAt,
+              exportedAt: packetDownload ? new Date().toISOString() : invoice.exportedAt,
               linkedDocumentIds:
                 exportDocumentId && !invoice.linkedDocumentIds?.includes(exportDocumentId)
                   ? [exportDocumentId, ...(invoice.linkedDocumentIds ?? [])]
@@ -7384,11 +7389,6 @@ ${profile.arbitrationProcedureNotes || vendor.notes || 'Insert the actual clause
     }
     const customer = customers.find((item) => item.id === invoice.customerId);
     const entity = data.entities.find((item) => item.id === invoice.entityId);
-    const packetDownload = downloadInvoicePacket({
-      invoice,
-      customer,
-      entity,
-    });
     const packetHtml = buildInvoicePacketHtml({
       invoice,
       customer,
@@ -7399,6 +7399,12 @@ ${profile.arbitrationProcedureNotes || vendor.notes || 'Insert the actual clause
       invoiceId: invoice.id,
       entityId: invoice.entityId,
       invoiceNumber: invoice.invoiceNumber,
+    });
+
+    const packetDownload = downloadInvoicePacket({
+      invoice,
+      customer,
+      entity,
     });
 
     const exportFile = new File([packetHtml], packetDownload.fileName, {
@@ -8688,9 +8694,9 @@ ${profile.arbitrationProcedureNotes || vendor.notes || 'Insert the actual clause
               customers={customers}
               entities={data.entities}
               onPreview={handlePreviewInvoice}
-              onSend={handleSendInvoice}
+              onSend={(id) => { void handleSendInvoice(id).catch(() => setOperationsNotice('Invoice delivery was not confirmed. No successful delivery was recorded.')); }}
               onMarkViewed={handleMarkInvoiceViewed}
-              onExport={handleExportInvoice}
+              onExport={(id) => { void handleExportInvoice(id).catch(() => setOperationsNotice('Invoice export could not be confirmed. Check your saved invoice, entity permission and server connection.')); }}
             />
             <EditableRecordSection
               title="Invoices"
@@ -9563,13 +9569,13 @@ ${profile.arbitrationProcedureNotes || vendor.notes || 'Insert the actual clause
               railControls={remittanceRailControls}
               onCreateReconciliation={handleCreateReconciliation}
               onAutoClear={handleAutoClearReconciliation}
-              onSaveStatement={handleSaveReconciliationStatement}
+              onSaveStatement={(...args) => { void handleSaveReconciliationStatement(...args).catch(() => setOperationsNotice('Statement processing was not confirmed. No imported accounting entries were posted.')); }}
               onApplySuggestedMatches={handleApplySuggestedReconciliationMatches}
               onAcceptLineSuggestion={handleAcceptReconciliationLineSuggestion}
               onFlagLineException={handleFlagReconciliationLineException}
               onCreateAdjustingEntry={handleCreateReconciliationAdjustingEntry}
               onApproveClose={handleApproveReconciliationClose}
-              onMarkCompleted={handleMarkReconciliationCompleted}
+              onMarkCompleted={(...args) => { void handleMarkReconciliationCompleted(...args).catch(() => setOperationsNotice('Reconciliation completion was not confirmed. The reconciliation remains open.')); }}
             />
           </PageSection>
         );

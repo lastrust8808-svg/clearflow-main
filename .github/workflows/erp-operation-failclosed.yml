@@ -6,6 +6,7 @@ on:
       - 'server/routes/erp.js'
       - 'tests/erp*.test.mjs'
       - 'server/services/erpJobReservation.js'
+      - 'server/services/erpInvoiceExport.js'
       - 'server/db/erp_operation_jobs.proposed.sql'
       - 'tests/erpPostgresSchema.test.sql'
       - 'tests/erpPostgres*.test.sh'
@@ -25,7 +26,7 @@ jobs:
       - run: node --check server/services/erpJobReservation.js
       - name: Validate PostgreSQL acceptance test shell syntax
         run: bash -n tests/erpPostgres*.test.sh
-      - run: node --test tests/erpJobReservation.test.mjs
+      - run: node --experimental-strip-types --test tests/erpJobReservation.test.mjs tests/erpInvoiceExport.test.mjs tests/erpClientReceipt.test.mjs
 
   postgres-schema:
     runs-on: ubuntu-latest

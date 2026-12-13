@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import pg from 'pg';
 
 // Only a specifically named, loopback CI database is permitted; do not infer
@@ -65,6 +66,15 @@ test('database-backed Google sessions isolate tenants, reject expired and revoke
 });
 
 test('authenticated browser bearer reaches real route boundaries without crossing tenants', async t => {
+  const client = new pg.Client({ connectionString: url });
+  await client.connect();
+  t.after(() => client.end());
+  // Explicitly named disposable CI database only. Do not deploy the proposed
+  // ERP schema or make a provider request using this acceptance fixture.
+  for (const path of ['../../server/db/versions/001_storage_foundation.sql',
+    '../../server/db/erp_operation_jobs.proposed.sql']) {
+    await client.query(readFileSync(new URL(path, import.meta.url), 'utf8'));
+  }
   const express = (await import('express')).default;
   const routes = await Promise.all(['storage', 'b2b', 'erp', 'plaid', 'mercury'].map(
     name => import('../../server/routes/' + name + '.js')));
@@ -94,6 +104,43 @@ test('authenticated browser bearer reaches real route boundaries without crossin
   assert.equal((await get(b2b(bId), a.token, bId)).status, 403);
   assert.equal((await get('/api/erp/ops-status', a.token, aId)).status, 200);
   assert.equal((await get('/api/erp/ops-status', a.token, bId)).status, 403);
+  const invoice = { id: 'export-invoice-' + crypto.randomUUID(), entityId: 'entity-' + crypto.randomUUID(),
+    invoiceNumber: 'INV-TEST', totalAmount: 25 };
+  await client.query('INSERT INTO clearflow_account_snapshots(account_id, app_data) VALUES($1, $2::jsonb) ON CONFLICT(account_id) DO UPDATE SET app_data=EXCLUDED.app_data',
+    [aId, JSON.stringify({ coreDataSnapshot: { invoices: [invoice] } })]);
+  const exportRequest = (session, accountId, body = { invoiceId: invoice.id, entityId: invoice.entityId, invoiceNumber: invoice.invoiceNumber }) =>
+    fetch(base + '/api/erp/invoice-exports', { method: 'POST',
+      headers: { Authorization: 'Bearer ' + session.token, 'x-clearflow-account-id': accountId, 'Content-Type': 'application/json' },
+      body: JSON.stringify(body) });
+  assert.equal((await exportRequest(a, aId)).status, 403);
+  assert.equal((await exportRequest(b, aId)).status, 403);
+  await client.query("INSERT INTO clearflow_entity_memberships(account_id, entity_id, permission, granted_by) VALUES($1,$2,'invoice_create','ci-fixture')", [aId, invoice.entityId]);
+  assert.equal((await exportRequest(a, aId, { invoiceId: 'not-saved', entityId: invoice.entityId, invoiceNumber: invoice.invoiceNumber })).status, 404);
+  const exported = await exportRequest(a, aId);
+  assert.equal(exported.status, 201);
+  const job = (await exported.json()).job;
+  assert.equal(job.durable, true);
+  assert.equal(job.status, 'queued');
+  const replay = await exportRequest(a, aId);
+  assert.equal(replay.status, 200);
+  assert.equal((await replay.json()).job.id, job.id);
+  assert.equal((await (await get('/api/erp/ops-status', a.token, aId)).json()).counts.invoiceExports, 1);
+  assert.equal((await (await get('/api/erp/ops-status', b.token, bId)).json()).counts.invoiceExports, 0);
+  const fresh = new pg.Client({ connectionString: url });
+  await fresh.connect();
+  try {
+    const stored = await fresh.query('SELECT tenant_id, actor_id, payload, status FROM erp_operation_jobs WHERE id=$1', [job.id]);
+    assert.equal(stored.rows[0].tenant_id, aId);
+    assert.equal(stored.rows[0].actor_id, a.user.id);
+    assert.equal(stored.rows[0].status, 'queued');
+    assert.deepEqual(stored.rows[0].payload.invoice, invoice);
+  } finally { await fresh.end(); }
+  await client.query("UPDATE clearflow_entity_memberships SET revoked_at=NOW() WHERE account_id=$1 AND entity_id=$2", [aId, invoice.entityId]);
+  assert.equal((await exportRequest(a, aId)).status, 403);
+  for (const path of ['/api/erp/invoice-deliveries', '/api/erp/settlements/execute',
+    '/api/erp/reconciliations/fixture/statement-import', '/api/erp/reconciliations/fixture/close']) {
+    assert.equal((await get(path, a.token, aId, 'POST')).status, 503);
+  }
   assert.equal((await get('/api/plaid/signal/prepare', a.token, aId, 'POST')).status, 200);
   assert.equal((await get('/api/plaid/signal/prepare', a.token, bId, 'POST')).status, 403);
   assert.equal((await get('/api/mercury/payment-status/fixture', a.token, aId)).status, 403);
