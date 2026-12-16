@@ -1,4 +1,4 @@
-import { AnalysisResult } from '../types/app.models';
+import type { AnalysisResult } from '../types/app.models';
 
 function escapeDriveQueryLiteral(value: string) {
   return value.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
@@ -188,12 +188,45 @@ class GoogleDriveService {
 
   async findFileInAppDataFolder(accessToken: string, fileName: string): Promise<string | null> {
     const query = `name='${escapeDriveQueryLiteral(fileName)}' and trashed=false`;
-    const response = await fetch(`https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(query)}&spaces=appDataFolder&fields=files(id)`, {
-      headers: { 'Authorization': `Bearer ${accessToken}` },
+    const params = new URLSearchParams({
+      q: query,
+      spaces: 'appDataFolder',
+      fields: 'nextPageToken,incompleteSearch,files(id)',
+      pageSize: '100',
     });
-    if (!response.ok) throw new Error('Failed to search for file in Google Drive App Data folder.');
-    const data = await response.json();
-    return data.files.length > 0 ? data.files[0].id : null;
+    const seenTokens = new Set<string>();
+    let fileId: string | null = null;
+
+    // Drive can return an empty or partial page before the end of a list.
+    // Never report absence, or select a backup to overwrite, until discovery
+    // is complete and the result is unambiguous.
+    for (let page = 0; page < 100; page++) {
+      const response = await fetch(`https://www.googleapis.com/drive/v3/files?${params}`, {
+        headers: { 'Authorization': `Bearer ${accessToken}` },
+      });
+      if (!response.ok) throw new Error('Failed to search for file in Google Drive App Data folder.');
+      const data = await response.json();
+      if (data?.incompleteSearch === true) throw new Error('Google Drive App Data search is incomplete.');
+      if (!Array.isArray(data?.files)) throw new Error('Google Drive returned an invalid file list.');
+      for (const file of data.files) {
+        if (typeof file?.id !== 'string' || !file.id.trim()) {
+          throw new Error('Google Drive returned an invalid file identifier.');
+        }
+        if (fileId !== null && file.id !== fileId) {
+          throw new Error('Multiple Google Drive workspace backups found; recovery requires resolution.');
+        }
+        fileId = file.id;
+      }
+
+      const next = data.nextPageToken;
+      if (next == null || next === '') return fileId;
+      if (typeof next !== 'string' || !next.trim() || seenTokens.has(next)) {
+        throw new Error('Invalid Google Drive pagination token.');
+      }
+      seenTokens.add(next);
+      params.set('pageToken', next);
+    }
+    throw new Error('Google Drive pagination limit reached before search completion.');
   }
 
   async createFileInAppDataFolder(accessToken: string, fileName: string, content: string): Promise<string> {
