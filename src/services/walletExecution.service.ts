@@ -1,4 +1,5 @@
 import type { DigitalAssetRecord, VendorRecord, WalletRecord } from '../types/core';
+import { isWalletTransactionHash } from './settlementReleaseGate.service';
 
 interface InjectedEthereumProvider {
   request?: (args: { method: string; params?: unknown[] }) => Promise<unknown>;
@@ -183,20 +184,23 @@ export async function executeInjectedWalletPayment(input: {
 }
 
 export async function pollInjectedWalletTransaction(txHash: string) {
-  if (!window.ethereum?.request) {
+  if (!isWalletTransactionHash(txHash) || typeof window === 'undefined' || !window.ethereum?.request) {
     return { status: 'provider_unavailable' as const };
   }
-
-  const receipt = (await window.ethereum.request({
-    method: 'eth_getTransactionReceipt',
-    params: [txHash],
-  })) as { status?: string } | null;
-
-  if (!receipt) {
-    return { status: 'pending' as const };
+  try {
+    const receipt = (await window.ethereum.request({
+      method: 'eth_getTransactionReceipt',
+      params: [txHash],
+    })) as { status?: string; transactionHash?: string; blockHash?: string } | null;
+    if (!receipt) return { status: 'pending' as const };
+    if (receipt.transactionHash?.toLowerCase() !== txHash.toLowerCase() ||
+        !isWalletTransactionHash(receipt.blockHash)) {
+      return { status: 'provider_unavailable' as const };
+    }
+    if (receipt.status === '0x1') return { status: 'confirmed' as const };
+    if (receipt.status === '0x0') return { status: 'failed' as const };
+    return { status: 'provider_unavailable' as const };
+  } catch {
+    return { status: 'provider_unavailable' as const };
   }
-
-  return {
-    status: receipt.status === '0x1' ? ('confirmed' as const) : ('failed' as const),
-  };
 }
