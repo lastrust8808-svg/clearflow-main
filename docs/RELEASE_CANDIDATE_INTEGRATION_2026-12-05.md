@@ -57,3 +57,64 @@ version, and is included in the staging runner and production readiness check.
 Disposable CI runs the migration twice and verifies committed ERP reservation
 retention through an actual server process restart. No hosted migration is
 performed by this branch update.
+
+## December 16 — owner, entity storage and customer accounting acceptance contract
+
+The personal verified login is the owner identity; adding a business or trust
+must not require changing that login. A single owner can have multiple entity
+workspaces, each with a distinct durable entity ID and explicit authority grants.
+An entity's email and Google Drive authorization are separate from the personal
+login. The owner dashboard may assemble authorized views without uploading one
+entity's private books or documents into another entity's Drive. The canonical
+server records and versioned recovery manifests must identify the entity and
+approved storage destination; repeated saves/retries must not create duplicate
+files or mix scopes. Switching the active entity or revoking a Drive grant must
+not modify or erase other entities. Legacy combined snapshots must be reconciled
+before any migration; do not delete the original or change its storage
+destination until partition completeness and recovery have been demonstrated.
+
+Internal and member-to-member ERP activity must have a stable shared transaction
+identifier, explicitly authorized sending and receiving entities, separate
+balanced postings in their respective books when applicable, and idempotent
+delivery/acceptance. Sharing an invoice, loan, collateral proposal, or transfer
+does not authorize access to the counterparty's unrelated records; an approval
+or document must not imply settlement or legal enforceability.
+
+Every customer must affirmatively sign a versioned membership agreement.
+ClearFlow must retain an authoritative copy independently of customer Drive
+access: actual accepted terms, scope/authority evidence, signer and signed time,
+price schedule and selected options, and a durable, replay-safe acceptance
+receipt. Existing customers require a non-destructive reconciliation of
+historical evidence and an explicit acceptance path where evidence is absent.
+Do not infer signature or consent from a saved email or existing entity.
+
+The membership contract reference value is the initial membership/setup fee
+plus twelve months of the applicable $33 or $55 monthly service and the agreed
+one-time/recurring storage and exclusive-option charges. The versioned approved
+catalog must specify exact initial fees and option prices and applicability.
+The older $150 fallback and $39/$89/$179 profile tiers are not evidence of
+approved new economics; do not activate prices, retroactively reprice, or
+charge an account from those legacy defaults. Contract reference value is
+non-cash and is not automatically recognized income, a receivable, a funded
+asset, or an entitlement. ClearFlow's separate customer subledger must retain
+agreements, authority records, invoices, amounts due, credit/refund adjustments
+and verified payment records, with a customer-visible statement and scoped
+receipts. Preserve the existing entitlement and document workstream contracts;
+server-side billing and evidence adapters must enforce these gates without
+fabricating payments or overwriting an accepted agreement.
+
+Immediate integration regression: retention package application no longer
+deletes accounts, reserves, assets or instruments based on display names or
+notes. New customer-facing membership copies prefer an existing personal
+workspace; older package scope is preserved pending an audited migration.
+For legacy workspaces lacking a personal entity the existing placement fallback
+remains until migration. Four functional tests cover unrelated record survival,
+repeat acceptance, terms-only acceptance, order-independent personal placement,
+and legacy scope preservation.
+
+Remaining release gates: real independently consented per-entity Drive routes
+and isolation/recovery; server-side agreement custody and immutable signed
+economics; approved pricing catalog and add-ons; customer-ledger billing and
+verified payment/credit/refund ingestion; entity authorization and bilateral ERP
+integration; synthetic end-to-end acceptance. No production migration,
+deployment, credentials, payment or live customer changes are authorized here.
