@@ -7,6 +7,9 @@ test('production readiness requires both durable account storage and server auth
  for(const key of Object.keys(valid)){const invalid={...valid};delete invalid[key];assert.throws(()=>productionDatabaseTargets(invalid),/Production requires/);}
  assert.throws(()=>productionDatabaseTargets({...valid,CLEARFLOW_AUTH_SECRET:' '.repeat(32)}));
  assert.equal(productionDatabaseTargets(valid).length,2);
+ const [storage]=productionDatabaseTargets(valid);
+ assert.ok(storage.tables.includes('erp_operation_jobs'));
+ assert.ok(storage.versions.includes('005_erp_operation_jobs'));
  assert.equal(productionDatabaseTargets({CLEARFLOW_OWNER_DATABASE_URL:'postgres://owner',CLEARFLOW_AUTH_SECRET:'a'.repeat(32)}).length,3);
 });
 test('nonproduction readiness does not require a live database',async()=>{await checkProductionReadiness({NODE_ENV:'test'});});

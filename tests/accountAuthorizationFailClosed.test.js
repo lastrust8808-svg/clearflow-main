@@ -37,3 +37,19 @@ test('internal ledger ingestion refuses unauthenticated writes', () => {
   requireInternalLedgerAuthorization({}, res);
   assert.equal(res.statusCode, 403);
 });
+
+test('a raw Google Drive bearer cannot substitute for a ClearFlow session', async t => {
+  const original = globalThis.fetch;
+  let providerCalls = 0;
+  globalThis.fetch = async () => {
+    providerCalls++;
+    return { ok: true, json: async () => ({ email: 'alice@example.com', email_verified: true }) };
+  };
+  t.after(() => { globalThis.fetch = original; });
+  const res = response();
+  let allowed = false;
+  await requireAccountAccess(request('google:alice@example.com', 'Bearer raw-google-token'), res, () => { allowed = true; });
+  assert.equal(allowed, false);
+  assert.equal(res.statusCode, 401);
+  assert.equal(providerCalls, 0);
+});

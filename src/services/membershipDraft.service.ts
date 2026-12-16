@@ -439,8 +439,19 @@ export function applyClearFlowRetentionRecords(
       appData.user.clearflowInternalLedgerStatus || ('pending' as const),
   };
 
+  // Retain historical package scope until a separate, audited migration can
+  // move it. New customer copies belong to the personal workspace when one
+  // exists, irrespective of the ordering of businesses and trusts.
+  const agreementDocumentId = `doc-clearflow-terms-${appData.user.id}`;
+  const existingAgreement = appData.coreDataSnapshot?.documents.find(
+    (item) => item.id === agreementDocumentId,
+  );
   const primaryEntityId =
-    appData.entities[0]?.id ?? appData.coreDataSnapshot?.entities[0]?.id;
+    existingAgreement?.entityId ??
+    appData.entities.find((item) => item.type === 'Personal')?.id ??
+    appData.coreDataSnapshot?.entities.find((item) => item.type === 'individual')?.id ??
+    appData.entities[0]?.id ??
+    appData.coreDataSnapshot?.entities[0]?.id;
 
   if (!primaryEntityId || !appData.coreDataSnapshot) {
     return {
@@ -450,7 +461,6 @@ export function applyClearFlowRetentionRecords(
   }
 
 
-  const agreementDocumentId = `doc-clearflow-terms-${appData.user.id}`;
   const privacyDocumentId = `doc-clearflow-privacy-${appData.user.id}`;
   const securityDocumentId = `doc-clearflow-security-${appData.user.id}`;
   const valueDocumentId = `doc-clearflow-contract-value-${appData.user.id}`;
@@ -459,21 +469,11 @@ export function applyClearFlowRetentionRecords(
   const contractMemoAssetAccountId = `acct-clearflow-contract-value-${appData.user.id}`;
   const contractMemoOffsetAccountId = `acct-clearflow-service-commitment-${appData.user.id}`;
   const contractMemoJournalId = `je-clearflow-contract-balance-${appData.user.id}`;
-  const cleanedSnapshot: CoreDataBundle = {
-    ...appData.coreDataSnapshot,
-    ledgerAccounts: appData.coreDataSnapshot.ledgerAccounts.filter(
-      (item) => !item.name.startsWith('ClearFlow '),
-    ),
-    treasuryAccounts: appData.coreDataSnapshot.treasuryAccounts.filter(
-      (item) => !item.name.startsWith('ClearFlow '),
-    ),
-    assets: appData.coreDataSnapshot.assets.filter((item) => !item.name.startsWith('ClearFlow ')),
-    instruments: appData.coreDataSnapshot.instruments.filter(
-      (item) =>
-        !item.title.startsWith('ClearFlow ') &&
-        !item.notes?.includes('platform-retained security agreement support'),
-    ),
-  };
+  // Only the explicitly generated membership records below are upserted by
+  // identifier. A customer may legitimately use ClearFlow in the name or
+  // notes of any entity record; display strings are not ownership evidence.
+  // Legacy platform artifacts require an audited, identifier-based migration.
+  const preservedSnapshot = appData.coreDataSnapshot;
 
   const agreementDocument: DocumentRecord = {
     id: agreementDocumentId,
@@ -590,7 +590,7 @@ export function applyClearFlowRetentionRecords(
 
   const baseDocuments = upsertById(
     upsertById(
-      upsertById(cleanedSnapshot.documents, agreementDocument),
+      upsertById(preservedSnapshot.documents, agreementDocument),
       privacyDocument
     ),
     securityDocument
@@ -602,7 +602,7 @@ export function applyClearFlowRetentionRecords(
 
   const nextLedgerAccounts = membershipCommitmentAccepted
     ? upsertById(
-        upsertById(cleanedSnapshot.ledgerAccounts, {
+        upsertById(preservedSnapshot.ledgerAccounts, {
           id: contractMemoAssetAccountId,
           entityId: primaryEntityId,
           code: 'MEMO-CF-CONTRACT',
@@ -625,10 +625,10 @@ export function applyClearFlowRetentionRecords(
           remittanceClassification: 'other',
         }
       )
-    : cleanedSnapshot.ledgerAccounts;
+    : preservedSnapshot.ledgerAccounts;
 
   const nextJournalEntries = membershipCommitmentAccepted
-    ? upsertById(cleanedSnapshot.journalEntries, {
+    ? upsertById(preservedSnapshot.journalEntries, {
         id: contractMemoJournalId,
         entityId: primaryEntityId,
         entryNumber: `CF-CONTRACT-${appData.user.id.slice(-8)}`,
@@ -644,16 +644,16 @@ export function applyClearFlowRetentionRecords(
         autoReconcileStatus: 'matched',
         verificationRequired: false,
       })
-    : cleanedSnapshot.journalEntries;
+    : preservedSnapshot.journalEntries;
 
   const nextSnapshot: CoreDataBundle = {
-    ...cleanedSnapshot,
+    ...preservedSnapshot,
     documents: upsertById(documentsWithContractValue, retainedRecordDocument),
     ledgerAccounts: nextLedgerAccounts,
     journalEntries: nextJournalEntries,
-    tokens: upsertById(cleanedSnapshot.tokens, agreementToken),
+    tokens: upsertById(preservedSnapshot.tokens, agreementToken),
     workspaceSettings: {
-      ...cleanedSnapshot.workspaceSettings,
+      ...preservedSnapshot.workspaceSettings,
       vaultRetentionPolicy: 'core_records_permanent',
       customRetentionNotes:
         'Core user agreement, security support records, and retained platform custody records are kept internally by ClearFlow while user workspace data can remain user-owned where configured.',

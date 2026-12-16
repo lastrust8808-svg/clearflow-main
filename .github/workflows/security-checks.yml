@@ -17,6 +17,8 @@ jobs:
       - run: npm ci --no-audit --no-fund
       - run: npm run lint
       - run: npm test
+      - name: Verify integrated membership and ERP reservations
+        run: node --test tests/membership*.test.mjs tests/erpJobReservation.test.mjs
       - run: npm run build
         env:
           VITE_API_BASE_URL: https://api.example.test
@@ -65,7 +67,7 @@ jobs:
           await c.query('CREATE DATABASE clearflow_google_session_test');
           await c.end();
           JS
-      - name: Verify Google session expiry, revocation and tenant isolation
+      - name: Verify Google session and real route tenant isolation
         run: node --test tests/integration/googleSessionDatabase.test.js
         env:
           CLEARFLOW_GOOGLE_SESSION_TEST_DATABASE_URL: postgres://postgres:clearflow-ci-only@localhost:5432/clearflow_google_session_test

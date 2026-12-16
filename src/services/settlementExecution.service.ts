@@ -1,4 +1,5 @@
 import { getApiBaseUrl } from './runtimeConfig.service';
+import { bankingSession } from './storageSession.service';
 
 type SettlementExecutionRail =
   | 'FedNow'
@@ -90,8 +91,14 @@ interface ExecuteSettlementPayload {
 }
 
 interface ExecuteSettlementResponse {
-  success: boolean;
+  success: true;
   execution: {
+    durable: true;
+    entityId: string;
+    paymentId: string;
+    settlementId: string;
+    amount: number;
+    currency: string;
     id: string;
     rail: SettlementExecutionRail;
     processorStatus: ProcessorStatus;
@@ -136,85 +143,40 @@ export interface SettlementExecutionCapabilitiesResponse {
   };
 }
 
-const ERP_API_BASE = getApiBaseUrl();
-
-function buildLocalId(prefix: string) {
-  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-}
-
-export async function executeSettlementProcessing(payload: ExecuteSettlementPayload) {
-  try {
-    const response = await fetch(`${ERP_API_BASE}/api/erp/settlements/execute`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(payload),
-    });
-
-    if (!response.ok) {
-      throw new Error('Failed to execute settlement.');
-    }
-
-    return (await response.json()) as ExecuteSettlementResponse;
-  } catch {
-    const vendorInstructionVerified = Boolean(
-      payload.vendorInstruction?.routingNumber && payload.vendorInstruction?.accountNumber
-    );
-    const sourceType = payload.sourceBankAccount
-      ? ('bank_account' as const)
-      : payload.sourceLedgerAccount
-        ? ('ledger_account' as const)
-        : ('manual_remittance' as const);
-
-    return {
-      success: true,
-      execution: {
-        id: buildLocalId('settlement-exec'),
-        rail:
-          payload.method === 'wire'
-            ? 'Fedwire'
-            : payload.sourceLedgerAccount
-              ? 'LedgerRemittance'
-              : 'StandardACH',
-        processorStatus: vendorInstructionVerified ? 'processing' : 'requires_review',
-        verificationStatus: vendorInstructionVerified ? 'pending' : 'exception',
-        verificationMethod: payload.sourceLedgerAccount
-          ? 'internal_control_token'
-          : 'bank_confirmation',
-        executionReason: vendorInstructionVerified
-          ? 'Local fallback execution path prepared from stored vendor payment instructions.'
-          : 'Vendor bank instructions are incomplete or unavailable.',
-        executionReference: buildLocalId('exec-ref'),
-        fundsRightsClassification: payload.fundsRightsClassification,
-        fundsApplicationClass:
-          payload.method === 'check'
-            ? 'check_issue'
-            : payload.vendorReceiveMethod === 'lockbox_coupon'
-              ? 'biller_direct_review'
-              : payload.fundsRightsClassification === 'consumer_household'
-                ? 'consumer_ppd'
-                : payload.fundsRightsClassification === 'commercial_business'
-                  ? 'commercial_ccd'
-                  : payload.fundsRightsClassification === 'fiduciary_administrative'
-                    ? 'fiduciary_admin'
-                    : 'manual_review',
-        sourceType,
-        vendorInstructionVerified,
-        simulatedProcessing: true,
-        liveExecution: false,
-        executionMode: 'staged',
-        executionProvider: 'manual',
-        payeeType: payload.vendorReceiveMethod === 'lockbox_coupon' ? 'biller_direct' : 'manual_payee',
-        externalStatus: vendorInstructionVerified ? 'staged' : 'manual_review',
-      },
-    };
+// Payment posting is a pre-release operation. An authenticated, bound,
+// durable reservation is the only acceptable response; finality belongs to
+// a separate provider-evidence workflow, not this call.
+export async function executeSettlementProcessing(payload: ExecuteSettlementPayload): Promise<ExecuteSettlementResponse> {
+  const { headers } = bankingSession();
+  const response = await fetch(`${getApiBaseUrl()}/api/erp/settlements/execute`, {
+    method: 'POST',
+    headers: { ...headers, 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+    cache: 'no-store',
+  });
+  if (!response.ok) throw new Error('Settlement reservation was not accepted.');
+  const result = await response.json();
+  const receipt = result?.execution;
+  if (result?.success !== true || receipt?.durable !== true ||
+      receipt.entityId !== payload.entityId || receipt.paymentId !== payload.paymentId ||
+      receipt.settlementId !== payload.settlementId || receipt.amount !== payload.amount ||
+      receipt.currency !== payload.currency ||
+      typeof receipt.id !== 'string' || !receipt.id.trim() ||
+      typeof receipt.executionReference !== 'string' || !receipt.executionReference.trim() ||
+      !['queued', 'requires_review', 'blocked'].includes(receipt.processorStatus) ||
+      !['pending', 'exception'].includes(receipt.verificationStatus) ||
+      receipt.executionMode !== 'staged' || receipt.liveExecution !== false ||
+      receipt.simulatedProcessing !== false ||
+      !['staged', 'manual_review'].includes(receipt.externalStatus)) {
+    throw new Error('Settlement reservation receipt could not be verified.');
   }
+  return result as ExecuteSettlementResponse;
 }
 
 export async function getSettlementExecutionCapabilities() {
   try {
-    const response = await fetch(`${ERP_API_BASE}/api/erp/settlements/execution-capabilities`);
+    const { headers } = bankingSession();
+    const response = await fetch(`${getApiBaseUrl()}/api/erp/settlements/execution-capabilities`, { headers, cache: 'no-store' });
     if (!response.ok) {
       throw new Error('Failed to load execution capabilities.');
     }
@@ -222,7 +184,7 @@ export async function getSettlementExecutionCapabilities() {
     return (await response.json()) as SettlementExecutionCapabilitiesResponse;
   } catch {
     return {
-      success: true,
+      success: false,
       capabilities: {
         provider: 'manual',
         executionMode: 'staged',
@@ -232,12 +194,12 @@ export async function getSettlementExecutionCapabilities() {
         wireOriginationReady: false,
         billerDirectReady: false,
         printableCheckReady: true,
-        positivePayReady: true,
+        positivePayReady: false,
         supportedPayeeTypes: ['manual_payee', 'bank_payee', 'biller_direct'],
         supportedMethods: ['check'],
         notes: [
           'Live settlement execution capabilities could not be loaded.',
-          'Printable check and Positive Pay support records can still be staged locally.',
+          'Printable check records can still be staged locally; Positive Pay submission is not confirmed.',
           'Treat external execution as staged until a provider confirms submission.',
         ],
       },

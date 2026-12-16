@@ -1,6 +1,6 @@
 import { bankingSession } from '../../services/storageSession.service';
 import { isPlaidOAuthReturn, readPlaidLinkSession } from '../../services/plaidOAuth.service';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { ComponentProps, CSSProperties, Dispatch, SetStateAction } from 'react';
 import type { CoreDataBundle, DocumentRecord, InvoiceRecord, SettlementPath, TokenRecord } from '../../types/core';
 import { analyzeAccountingUpload } from '../../services/accountingIntake.service';
@@ -45,6 +45,7 @@ import {
 import { syncPlaidItemToLedger } from '../../services/bankFeed.service';
 import { plaidService } from '../../services/plaid.service';
 import { executeSettlementProcessing } from '../../services/settlementExecution.service';
+import { getOutgoingReleaseBlockReason, isWalletTransactionHash } from '../../services/settlementReleaseGate.service';
 import { buildSecurityMerchantSuggestions } from '../../services/securityMerchantCatalog.service';
 import { scopeBundleToEntity } from '../../services/entityBundleScope.service';
 import { postInterEntityMovement } from '../../services/interEntityMovement.service';
@@ -321,6 +322,7 @@ export default function AccountingPage({ data, setData, activeEntityId }: Accoun
   );
   const [activeSubsection, setActiveSubsection] =
     useState<AccountingSection>('dashboard');
+  const walletReleaseInFlight = useRef(new Set<string>());
   const [isInvoiceModalOpen, setIsInvoiceModalOpen] = useState(false);
   const [isBillModalOpen, setIsBillModalOpen] = useState(false);
   const [isReceiptModalOpen, setIsReceiptModalOpen] = useState(false);
@@ -3914,8 +3916,8 @@ ${profile.arbitrationProcedureNotes || vendor.notes || 'Insert the actual clause
       payload.direction === 'outgoing' && payload.counterpartyType === 'vendor'
         ? activeEntityAuthorityReleaseHoldReason
         : undefined;
-    const policyReleaseHoldReason =
-      authorityReleaseHoldReason ||
+    let policyReleaseHoldReason =
+      authorityReleaseHoldReason || (
       vendorReceiveMethod &&
       !isVendorReceiveMethodSupported(selectedVendor, vendorReceiveMethod)
         ? `The vendor receive method ${vendorReceiveMethod.replace('_', ' ')} is not supported by the saved vendor delivery profile.`
@@ -3941,30 +3943,18 @@ ${profile.arbitrationProcedureNotes || vendor.notes || 'Insert the actual clause
                 data.workspaceSettings.achReleaseReviewThreshold,
                 entity.operationalDefaults?.baseCurrency || data.workspaceSettings.baseCurrency,
               )}.`
-      : undefined;
-    const vendorDeliveryStatus =
-      payload.counterpartyType !== 'vendor'
-        ? ('delivery_ready' as const)
-        : !vendorReceiveMethod || vendorReceiveMethod === 'manual_review'
-          ? ('manual_review' as const)
-          : policyReleaseHoldReason
-            ? ('manual_review' as const)
-            : ('delivery_ready' as const);
-    const externalRecognitionStatus =
-      payload.counterpartyType !== 'vendor'
-        ? ('internal_only' as const)
-        : !vendorReceiveMethod || vendorReceiveMethod === 'manual_review'
-          ? ('manual_review' as const)
-          : policyReleaseHoldReason
-            ? ('manual_review' as const)
-            : ('recognized_by_saved_terms' as const);
+      : undefined);
     const requiresWalletExecution =
       payload.direction === 'outgoing' &&
       payload.counterpartyType === 'vendor' &&
-      payload.method === 'digital_asset' &&
-      Boolean(selectedWallet);
-    const settlementExecutionResponse = requiresSettlementExecution && !policyReleaseHoldReason
-      ? await executeSettlementProcessing({
+      payload.method === 'digital_asset';
+    if (requiresWalletExecution && !selectedWallet) {
+      policyReleaseHoldReason ||= 'Select an authorized wallet before releasing a digital asset payment.';
+    }
+    let settlementExecutionResponse: Awaited<ReturnType<typeof executeSettlementProcessing>> | null = null;
+    if (requiresSettlementExecution && !policyReleaseHoldReason) {
+      try {
+        settlementExecutionResponse = await executeSettlementProcessing({
           entityId: entity.id,
           paymentId,
           settlementId,
@@ -4018,8 +4008,28 @@ ${profile.arbitrationProcedureNotes || vendor.notes || 'Insert the actual clause
               }
             : null,
           vendorReceiveMethod,
-        })
-      : null;
+        });
+      } catch {
+        policyReleaseHoldReason = 'Payment recorded for review. No authenticated durable reservation or funds release was confirmed.';
+      }
+    }
+    const vendorDeliveryStatus =
+      payload.counterpartyType !== 'vendor'
+        ? ('delivery_ready' as const)
+        : !vendorReceiveMethod || vendorReceiveMethod === 'manual_review'
+          ? ('manual_review' as const)
+          : policyReleaseHoldReason
+            ? ('manual_review' as const)
+            : ('delivery_ready' as const);
+    const externalRecognitionStatus =
+      payload.counterpartyType !== 'vendor'
+        ? ('internal_only' as const)
+        : !vendorReceiveMethod || vendorReceiveMethod === 'manual_review'
+          ? ('manual_review' as const)
+          : policyReleaseHoldReason
+            ? ('manual_review' as const)
+            : ('recognized_by_saved_terms' as const);
+
 
     setData((prev) => {
       const paymentRightsResolution = resolvePaymentRightsClassification({
@@ -4258,11 +4268,11 @@ ${profile.arbitrationProcedureNotes || vendor.notes || 'Insert the actual clause
           : requiresWalletExecution
             ? {
                 sourceType: selectedTreasuryAccount || sourceLedgerAccount ? 'ledger_account' : 'manual_remittance',
-                executionMode: 'live',
+                executionMode: 'staged',
                 executionProvider: 'manual',
                 payeeType: 'manual_payee',
-                liveExecution: true,
-                externalStatus: 'submitted',
+                liveExecution: false,
+                externalStatus: 'staged',
                 executionRail: 'None',
                 processorStatus: 'queued',
                 executionReason: 'Wallet settlement is waiting for release and on-chain confirmation.',
@@ -4332,7 +4342,7 @@ ${profile.arbitrationProcedureNotes || vendor.notes || 'Insert the actual clause
             id: onChainTransactionId,
             entityId: entity.id,
             walletId: selectedWallet?.id,
-            txHash: `0x${Math.random().toString(16).slice(2)}${Math.random()
+            txHash: requiresWalletExecution ? '' : `0x${Math.random().toString(16).slice(2)}${Math.random()
               .toString(16)
               .slice(2)}`.slice(0, 34),
             network: selectedWallet?.network || selectedDigitalAsset?.network || 'Ethereum',
@@ -4418,14 +4428,12 @@ ${profile.arbitrationProcedureNotes || vendor.notes || 'Insert the actual clause
         bankAccount: sourceBankAccount,
         transactionId,
         state:
-          settlementExecutionResponse?.execution.processorStatus === 'blocked' ||
+          policyReleaseHoldReason || settlementExecutionResponse?.execution.processorStatus === 'blocked' ||
           settlementExecutionResponse?.execution.processorStatus === 'requires_review'
             ? 'exception'
             : paymentStatus === 'settled'
               ? 'matched'
-              : sourceBankAccount
-                ? 'pending'
-                : 'matched',
+              : 'pending',
         note:
           settlementExecutionResponse?.execution.executionReason ||
           `Operational ${payload.method} movement generated from ERP payment posting.`,
@@ -4514,7 +4522,7 @@ ${profile.arbitrationProcedureNotes || vendor.notes || 'Insert the actual clause
           selectedWallet?.id,
         executionMode:
           settlementExecutionResponse?.execution.executionMode ||
-          (requiresWalletExecution ? ('live' as const) : ('staged' as const)),
+          ('staged' as const),
         executionProvider:
           settlementExecutionResponse?.execution.executionProvider || ('manual' as const),
         payeeType:
@@ -4523,11 +4531,11 @@ ${profile.arbitrationProcedureNotes || vendor.notes || 'Insert the actual clause
             ? ('biller_direct' as const)
             : ('manual_payee' as const)),
         liveExecution:
-          settlementExecutionResponse?.execution.liveExecution || Boolean(requiresWalletExecution),
+          settlementExecutionResponse?.execution.liveExecution || false,
         externalStatus:
           settlementExecutionResponse?.execution.externalStatus ||
           (requiresWalletExecution
-            ? ('submitted' as const)
+            ? ('staged' as const)
             : policyReleaseHoldReason
               ? ('manual_review' as const)
               : ('staged' as const)),
@@ -4571,7 +4579,7 @@ ${profile.arbitrationProcedureNotes || vendor.notes || 'Insert the actual clause
           settlementStatus === 'exception'
             ? ('exception' as const)
             : prev.workspaceSettings.autoReconcileJournalEntries
-              ? sourceBankAccount && paymentStatus !== 'settled'
+              ? paymentStatus !== 'settled'
                 ? ('pending' as const)
                 : ('matched' as const)
               : undefined,
@@ -4646,7 +4654,7 @@ ${profile.arbitrationProcedureNotes || vendor.notes || 'Insert the actual clause
             prev.workspaceSettings.autoReconcileJournalEntries)
             ? settlementStatus === 'exception'
               ? ('exception' as const)
-              : sourceBankAccount && paymentStatus !== 'settled'
+              : paymentStatus !== 'settled'
                 ? ('pending' as const)
                 : ('matched' as const)
             : undefined,
@@ -5197,7 +5205,7 @@ ${profile.arbitrationProcedureNotes || vendor.notes || 'Insert the actual clause
 
     setIsPaymentModalOpen(false);
     returnToAccountingDashboard(
-      `Saved ${payload.direction === 'incoming' ? 'incoming' : 'outgoing'} payment for ${formatCurrency(
+      policyReleaseHoldReason || `Saved ${payload.direction === 'incoming' ? 'incoming' : 'outgoing'} payment for ${formatCurrency(
         amount,
         entity.operationalDefaults?.baseCurrency || data.workspaceSettings.baseCurrency,
       )}.`,
@@ -5426,6 +5434,13 @@ ${profile.arbitrationProcedureNotes || vendor.notes || 'Insert the actual clause
       data.workspaceSettings.workspaceName ||
       'ClearFlow Operator';
     const livePayment = data.payments.find((item) => item.id === paymentId);
+    const liveSettlement = data.settlements.find((item) => item.id === livePayment?.linkedSettlementId);
+    const releaseBlock = getOutgoingReleaseBlockReason(livePayment, liveSettlement);
+    if (releaseBlock) {
+      setOperationsNotice(releaseBlock);
+      return;
+    }
+    if (walletReleaseInFlight.current.has(paymentId)) return;
     const liveRailControl = getRemittanceRailControl(data, paymentId);
 
     if (hasHardRailBlocks(liveRailControl)) {
@@ -5442,6 +5457,15 @@ ${profile.arbitrationProcedureNotes || vendor.notes || 'Insert the actual clause
       livePayment?.counterpartyType === 'vendor' && livePayment.counterpartyId
         ? data.vendors.find((item) => item.id === livePayment.counterpartyId)
         : undefined;
+    const liveOnChain = data.onChainTransactions.find((item) => item.id === livePayment?.linkedOnChainTransactionId);
+    if (!livePayment || !liveWallet || !liveVendor || !liveOnChain ||
+        liveWallet.entityId !== livePayment.entityId || liveVendor.entityId !== livePayment.entityId ||
+        liveOnChain.entityId !== livePayment.entityId || liveOnChain.linkedPaymentId !== paymentId ||
+        liveOnChain.linkedSettlementId !== livePayment.linkedSettlementId ||
+        liveOnChain.status !== 'pending' || isWalletTransactionHash(liveOnChain.txHash)) {
+      setOperationsNotice('Wallet release requires linked entity records and an unbroadcast payment.');
+      return;
+    }
     const liveDigitalAsset = livePayment?.linkedDigitalAssetId
       ? data.digitalAssets.find((item) => item.id === livePayment.linkedDigitalAssetId)
       : undefined;
@@ -5460,6 +5484,7 @@ ${profile.arbitrationProcedureNotes || vendor.notes || 'Insert the actual clause
 
     if (livePayment?.method === 'digital_asset' && liveWallet && liveVendor) {
       if (canUseInjectedWalletExecution(liveWallet, liveVendor)) {
+        walletReleaseInFlight.current.add(paymentId);
         try {
           walletExecution = await executeInjectedWalletPayment({
             wallet: liveWallet,
@@ -5475,8 +5500,8 @@ ${profile.arbitrationProcedureNotes || vendor.notes || 'Insert the actual clause
         } catch (error) {
           setOperationsNotice(
             error instanceof Error
-              ? `${error.message} Release stayed in controlled queue.`
-              : 'Wallet broadcast failed, so the payment stayed in controlled queue.'
+              ? `${error.message} Release stayed in controlled queue; verify wallet history before retrying.`
+              : 'Wallet broadcast outcome was not confirmed. Verify wallet history before retrying.'
           );
         }
       } else if (!liveVendor.paymentInstructions?.digitalWalletAddress) {
@@ -5498,6 +5523,10 @@ ${profile.arbitrationProcedureNotes || vendor.notes || 'Insert the actual clause
       }
     }
 
+    if (!isWalletTransactionHash(walletExecution?.txHash)) {
+      return;
+    }
+
     setData((prev) => {
       const payment = prev.payments.find((item) => item.id === paymentId);
       if (!payment) {
@@ -5508,23 +5537,9 @@ ${profile.arbitrationProcedureNotes || vendor.notes || 'Insert the actual clause
         ? prev.settlements.find((item) => item.id === payment.linkedSettlementId)
         : undefined;
 
-      if (
-        payment.direction !== 'outgoing' ||
-        payment.counterpartyType !== 'vendor' ||
-        (payment.method !== 'ach' && payment.method !== 'wire' && payment.method !== 'check' && payment.method !== 'digital_asset') ||
-        payment.releaseStatus === 'released' ||
-        payment.complianceConfirmationStatus === 'pending' ||
-        (payment.approvalStatus !== 'approved' && payment.approvalStatus !== 'not_required') ||
-        settlement?.processorStatus === 'requires_review' ||
-        settlement?.processorStatus === 'blocked'
-      ) {
-        return prev;
-      }
+      if (getOutgoingReleaseBlockReason(payment, settlement)) return prev;
 
       const linkedTokenIds = settlement?.linkedTokenIds || (payment.releaseTokenId ? [payment.releaseTokenId] : []);
-      const treasuryAccount = payment.treasuryAccountId
-        ? prev.treasuryAccounts.find((account) => account.id === payment.treasuryAccountId)
-        : undefined;
       const sourceBankAccount = payment.sourceBankAccountId
         ? prev.bankAccounts.find((account) => account.id === payment.sourceBankAccountId)
         : undefined;
@@ -5532,11 +5547,8 @@ ${profile.arbitrationProcedureNotes || vendor.notes || 'Insert the actual clause
         prev,
         bankAccount: sourceBankAccount,
         transactionId: payment.linkedTransactionIds?.[0] || payment.id,
-        state: payment.method === 'digital_asset' ? 'pending' : 'matched',
-        note:
-          payment.method === 'digital_asset'
-            ? 'Released to digital-asset settlement controls and waiting for final confirmation.'
-            : `Released by ${releaser} through the ERP remittance desk.`,
+        state: 'pending',
+        note: 'Released to digital-asset settlement controls and waiting for final confirmation.',
         preparedBy: 'ERP Release Controls',
       });
 
@@ -5546,7 +5558,7 @@ ${profile.arbitrationProcedureNotes || vendor.notes || 'Insert the actual clause
           item.id === paymentId
             ? {
                 ...item,
-                status: payment.method === 'digital_asset' ? 'initiated' : 'settled',
+                status: 'initiated',
                 releaseStatus: 'released',
                 releasedBy: releaser,
                 releasedAt,
@@ -5555,7 +5567,10 @@ ${profile.arbitrationProcedureNotes || vendor.notes || 'Insert the actual clause
                   item.method === 'digital_asset' && item.settlementExecution
                     ? {
                         ...item.settlementExecution,
-                        processorStatus: walletExecution ? 'processing' : item.settlementExecution.processorStatus,
+                        processorStatus: 'processing',
+                        executionMode: 'live',
+                        liveExecution: true,
+                        externalStatus: 'submitted',
                         executionReason: walletExecution
                           ? walletExecution.transferKind === 'erc20_transfer'
                             ? `Broadcast token transfer through injected wallet control to ${walletExecution.destinationAddress}${walletExecution.assetSymbol ? ` using ${walletExecution.assetSymbol}` : ''}.`
@@ -5572,25 +5587,20 @@ ${profile.arbitrationProcedureNotes || vendor.notes || 'Insert the actual clause
           item.id === payment.linkedSettlementId
             ? {
                 ...item,
-                status: payment.method === 'digital_asset' ? 'clearing' : 'settled',
-                processorStatus: payment.method === 'digital_asset' ? 'processing' : 'settled',
+                status: 'clearing',
+                processorStatus: 'processing',
+                executionMode: 'live',
+                liveExecution: true,
+                externalStatus: 'submitted',
                 releasedAt,
                 releasedBy: releaser,
-                actualSettlementDate:
-                  payment.method === 'digital_asset' ? item.actualSettlementDate : releasedAt.slice(0, 10),
-                liquidCashStage:
-                  payment.method === 'digital_asset' ? 'pending_liquidation' : 'liquid_cash_released',
-                verificationStatus: payment.method === 'digital_asset' ? 'pending' : 'verified',
+                actualSettlementDate: undefined,
+                liquidCashStage: 'pending_liquidation',
+                verificationStatus: 'pending',
                 verificationReference:
-                  payment.method === 'digital_asset'
-                    ? walletExecution
-                      ? walletExecution.transferKind === 'erc20_transfer'
-                        ? `Released by ${releaser}. Token transfer broadcast on-chain and waiting for confirmation.`
-                        : `Released by ${releaser}. Broadcast on-chain and waiting for confirmation.`
-                      : `Released by ${releaser} and waiting for on-chain confirmation.`
-                    : `Released by ${releaser} through the remittance control desk.`,
+                  `Broadcast by ${releaser}; pending on-chain confirmation.`,
                 executionReference: walletExecution?.txHash || item.executionReference,
-                autoReconcileStatus: payment.method === 'digital_asset' ? item.autoReconcileStatus : 'matched',
+                autoReconcileStatus: 'pending',
               }
             : item
         ),
@@ -5607,7 +5617,7 @@ ${profile.arbitrationProcedureNotes || vendor.notes || 'Insert the actual clause
           settlement?.linkedRemittanceStatementId && item.id === settlement.linkedRemittanceStatementId
             ? {
                 ...item,
-                status: payment.method === 'digital_asset' ? 'accepted' : 'performed',
+                status: 'accepted',
               }
             : item
         ),
@@ -5615,32 +5625,17 @@ ${profile.arbitrationProcedureNotes || vendor.notes || 'Insert the actual clause
           settlement?.linkedInstrumentSettlementId && item.id === settlement.linkedInstrumentSettlementId
             ? {
                 ...item,
-                performanceStatus:
-                  payment.method === 'digital_asset' ? 'presented' : 'performed',
-                performedAmount:
-                  payment.method === 'digital_asset' ? item.performedAmount : payment.amount,
+                performanceStatus: 'presented',
               }
             : item
         ),
-        treasuryAccounts: treasuryAccount
-          ? prev.treasuryAccounts.map((account) =>
-              account.id === treasuryAccount.id
-                ? {
-                    ...account,
-                    reservedBalance: Number(
-                      Math.max(0, (account.reservedBalance ?? 0) - payment.amount).toFixed(2)
-                    ),
-                  }
-                : account
-            )
-          : prev.treasuryAccounts,
         reconciliations: releaseReconciliation.reconciliations,
         tokens: prev.tokens.map((token) =>
           linkedTokenIds.includes(token.id)
             ? {
                 ...token,
-                status: 'verified',
-                verifiedAt: releasedAt,
+                status: 'issued',
+                verifiedAt: undefined,
                 proofReference:
                   token.proofReference ||
                   `Released by ${releaser} through the remittance control desk.`,
@@ -5651,12 +5646,6 @@ ${profile.arbitrationProcedureNotes || vendor.notes || 'Insert the actual clause
           item.linkedPaymentId === paymentId
             ? {
                 ...item,
-                status:
-                  payment.method === 'digital_asset'
-                    ? item.status
-                    : settlement?.processorStatus === 'blocked'
-                      ? 'returned'
-                      : 'closed',
                 notes:
                   item.notes ||
                   `Released by ${releaser} through the ERP remittance desk.`,
@@ -5680,11 +5669,9 @@ ${profile.arbitrationProcedureNotes || vendor.notes || 'Insert the actual clause
   const handleConfirmWalletSettlement = async (
     paymentId: string,
     options?: {
-      allowManualFallback?: boolean;
       silentPending?: boolean;
     }
   ) => {
-    const allowManualFallback = options?.allowManualFallback ?? true;
     const silentPending = options?.silentPending ?? false;
     const confirmedAt = new Date().toISOString();
     const confirmer =
@@ -5700,7 +5687,7 @@ ${profile.arbitrationProcedureNotes || vendor.notes || 'Insert the actual clause
       ? data.onChainTransactions.find((item) => item.id === livePayment.linkedOnChainTransactionId)
       : undefined;
 
-    if (livePayment?.method === 'digital_asset' && liveWallet && liveOnChain?.txHash) {
+    if (livePayment?.method === 'digital_asset' && livePayment.status === 'initiated' && livePayment.releaseStatus === 'released' && liveWallet && liveOnChain?.status === 'pending' && isWalletTransactionHash(liveOnChain.txHash)) {
       const pollResult = await pollInjectedWalletTransaction(liveOnChain.txHash);
       if (pollResult.status === 'pending') {
         if (!silentPending) {
@@ -5712,7 +5699,9 @@ ${profile.arbitrationProcedureNotes || vendor.notes || 'Insert the actual clause
       }
 
       if (pollResult.status === 'failed') {
-        setData((prev) => ({
+        setData((prev) => {
+          if (!prev.payments.some(item => item.id === paymentId && item.status === 'initiated' && item.releaseStatus === 'released') || !prev.onChainTransactions.some(item => item.id === liveOnChain.id && item.txHash === liveOnChain.txHash && item.status === 'pending')) return prev;
+          return {
           ...prev,
           payments: prev.payments.map((item) =>
             item.id === paymentId ? { ...item, status: 'failed' } : item
@@ -5732,30 +5721,20 @@ ${profile.arbitrationProcedureNotes || vendor.notes || 'Insert the actual clause
           onChainTransactions: prev.onChainTransactions.map((item) =>
             item.id === liveOnChain.id ? { ...item, status: 'failed' } : item
           ),
-        }));
+        };
+        });
         setOperationsNotice(`Wallet transaction ${liveOnChain.txHash} failed on-chain.`);
         return;
       }
 
-      if (pollResult.status === 'provider_unavailable') {
-        if (!allowManualFallback) {
-          return;
-        }
-
-        setOperationsNotice(
-          'Live wallet receipt polling is temporarily unavailable, so a controlled manual confirmation is being applied.'
-        );
-      } else {
-        setOperationsNotice(`Wallet transaction ${liveOnChain.txHash} confirmed on-chain.`);
-      }
-    } else if (livePayment?.method === 'digital_asset') {
-      if (!allowManualFallback) {
+      if (pollResult.status !== 'confirmed') {
+        if (!silentPending) setOperationsNotice('Wallet receipt is unavailable. Payment remains pending.');
         return;
       }
-
-      setOperationsNotice(
-        'Manual confirmation applied because live provider receipt polling was not available for this wallet.'
-      );
+      setOperationsNotice(`Wallet transaction ${liveOnChain.txHash} confirmed on-chain.`);
+    } else {
+      if (!silentPending) setOperationsNotice('A confirmed provider receipt is required; no manual settlement was applied.');
+      return;
     }
 
     setData((prev) => {
@@ -5765,7 +5744,10 @@ ${profile.arbitrationProcedureNotes || vendor.notes || 'Insert the actual clause
         payment.direction !== 'outgoing' ||
         payment.counterpartyType !== 'vendor' ||
         payment.method !== 'digital_asset' ||
-        payment.releaseStatus !== 'released'
+        payment.releaseStatus !== 'released' ||
+        payment.status !== 'initiated' ||
+        payment.linkedOnChainTransactionId !== liveOnChain.id ||
+        !prev.onChainTransactions.some((item) => item.id === liveOnChain.id && item.txHash === liveOnChain.txHash && item.status === 'pending')
       ) {
         return prev;
       }
@@ -5797,6 +5779,7 @@ ${profile.arbitrationProcedureNotes || vendor.notes || 'Insert the actual clause
                     ? {
                         ...item.settlementExecution,
                         processorStatus: 'settled',
+                        externalStatus: 'settled',
                         executionReason:
                           item.settlementExecution.executionReason ||
                           `Confirmed on-chain by ${confirmer}.`,
@@ -5811,6 +5794,7 @@ ${profile.arbitrationProcedureNotes || vendor.notes || 'Insert the actual clause
                 ...item,
                 status: 'settled',
                 processorStatus: 'settled',
+                externalStatus: 'settled',
                 actualSettlementDate: confirmedAt.slice(0, 10),
                 liquidCashStage: 'liquid_cash_released',
                 verificationStatus: 'verified',
@@ -5826,6 +5810,11 @@ ${profile.arbitrationProcedureNotes || vendor.notes || 'Insert the actual clause
                 status: 'confirmed',
               }
             : item
+        ),
+        treasuryAccounts: prev.treasuryAccounts.map(account =>
+          account.id === payment.treasuryAccountId
+            ? { ...account, reservedBalance: Number(Math.max(0, (account.reservedBalance ?? 0) - payment.amount).toFixed(2)) }
+            : account
         ),
         digitalAssets: digitalAsset
           ? prev.digitalAssets.map((item) =>
@@ -5912,7 +5901,6 @@ ${profile.arbitrationProcedureNotes || vendor.notes || 'Insert the actual clause
         }
 
         await handleConfirmWalletSettlement(payment.id, {
-          allowManualFallback: false,
           silentPending: true,
         });
       }
@@ -7224,7 +7212,7 @@ ${profile.arbitrationProcedureNotes || vendor.notes || 'Insert the actual clause
       workspaceSettings: data.workspaceSettings,
     });
     const needsPacketDocument = invoice.deliveryMethod !== 'internal_user';
-    const exportDocumentId = needsPacketDocument ? `doc-export-${invoiceId}-${Date.now()}` : null;
+    let exportDocumentId: string | null = null;
     const attachmentFileName = emailPayload.attachmentFileName || buildInvoicePacketFileName(invoice);
 
     let deliveryResponse:
@@ -7247,7 +7235,7 @@ ${profile.arbitrationProcedureNotes || vendor.notes || 'Insert the actual clause
       deliveryNotes = `Internal ClearFlow delivery queued for ${
         invoice.internalDeliveryTarget || 'member'
       }.`;
-      deliveryStatus = 'sent';
+      deliveryStatus = deliveryResponse.job.status === 'sent' ? 'sent' : 'ready_to_send';
     } else if (invoice.deliveryMethod === 'email' && recipientEmail) {
       deliveryResponse = await queueInvoiceDelivery({
         invoiceId: invoice.id,
@@ -7267,6 +7255,9 @@ ${profile.arbitrationProcedureNotes || vendor.notes || 'Insert the actual clause
       if (deliveryResponse.job.status === 'sent') {
         deliveryNotes = `Invoice emailed directly to ${recipientEmail} as ${emailPayload.fromName} from the configured ClearFlow billing mailbox.`;
         deliveryStatus = 'sent';
+      } else if (deliveryResponse.job.status === 'queued' || deliveryResponse.job.status === 'processing') {
+        deliveryNotes = 'Invoice delivery is reserved, but delivery has not been verified.';
+        deliveryStatus = 'ready_to_send';
       } else {
         exportResponse = await queueInvoiceExport({
           invoiceId: invoice.id,
@@ -7319,6 +7310,8 @@ ${profile.arbitrationProcedureNotes || vendor.notes || 'Insert the actual clause
           : `${packetDownload.fileName} downloaded for manual invoice delivery.`;
     }
 
+    // Only record an export document when a real local packet exists.
+    exportDocumentId = needsPacketDocument && packetDownload ? `doc-export-${invoiceId}-${Date.now()}` : null;
     setData((prev) => ({
       ...prev,
       invoices: prev.invoices.map((invoice) =>
@@ -7332,7 +7325,7 @@ ${profile.arbitrationProcedureNotes || vendor.notes || 'Insert the actual clause
                 deliveryStatus === 'sent' ? new Date().toISOString() : invoice.sentAt,
               deliveryJobId: deliveryResponse?.job.id || invoice.deliveryJobId,
               exportJobId: exportResponse?.job.id || invoice.exportJobId,
-              exportedAt: needsPacketDocument ? new Date().toISOString() : invoice.exportedAt,
+              exportedAt: packetDownload ? new Date().toISOString() : invoice.exportedAt,
               linkedDocumentIds:
                 exportDocumentId && !invoice.linkedDocumentIds?.includes(exportDocumentId)
                   ? [exportDocumentId, ...(invoice.linkedDocumentIds ?? [])]
@@ -7384,11 +7377,6 @@ ${profile.arbitrationProcedureNotes || vendor.notes || 'Insert the actual clause
     }
     const customer = customers.find((item) => item.id === invoice.customerId);
     const entity = data.entities.find((item) => item.id === invoice.entityId);
-    const packetDownload = downloadInvoicePacket({
-      invoice,
-      customer,
-      entity,
-    });
     const packetHtml = buildInvoicePacketHtml({
       invoice,
       customer,
@@ -7399,6 +7387,12 @@ ${profile.arbitrationProcedureNotes || vendor.notes || 'Insert the actual clause
       invoiceId: invoice.id,
       entityId: invoice.entityId,
       invoiceNumber: invoice.invoiceNumber,
+    });
+
+    const packetDownload = downloadInvoicePacket({
+      invoice,
+      customer,
+      entity,
     });
 
     const exportFile = new File([packetHtml], packetDownload.fileName, {
@@ -8688,9 +8682,9 @@ ${profile.arbitrationProcedureNotes || vendor.notes || 'Insert the actual clause
               customers={customers}
               entities={data.entities}
               onPreview={handlePreviewInvoice}
-              onSend={handleSendInvoice}
+              onSend={(id) => { void handleSendInvoice(id).catch(() => setOperationsNotice('Invoice delivery was not confirmed. No successful delivery was recorded.')); }}
               onMarkViewed={handleMarkInvoiceViewed}
-              onExport={handleExportInvoice}
+              onExport={(id) => { void handleExportInvoice(id).catch(() => setOperationsNotice('Invoice export could not be confirmed. Check your saved invoice, entity permission and server connection.')); }}
             />
             <EditableRecordSection
               title="Invoices"
@@ -9563,13 +9557,13 @@ ${profile.arbitrationProcedureNotes || vendor.notes || 'Insert the actual clause
               railControls={remittanceRailControls}
               onCreateReconciliation={handleCreateReconciliation}
               onAutoClear={handleAutoClearReconciliation}
-              onSaveStatement={handleSaveReconciliationStatement}
+              onSaveStatement={(...args) => { void handleSaveReconciliationStatement(...args).catch(() => setOperationsNotice('Statement processing was not confirmed. No imported accounting entries were posted.')); }}
               onApplySuggestedMatches={handleApplySuggestedReconciliationMatches}
               onAcceptLineSuggestion={handleAcceptReconciliationLineSuggestion}
               onFlagLineException={handleFlagReconciliationLineException}
               onCreateAdjustingEntry={handleCreateReconciliationAdjustingEntry}
               onApproveClose={handleApproveReconciliationClose}
-              onMarkCompleted={handleMarkReconciliationCompleted}
+              onMarkCompleted={(...args) => { void handleMarkReconciliationCompleted(...args).catch(() => setOperationsNotice('Reconciliation completion was not confirmed. The reconciliation remains open.')); }}
             />
           </PageSection>
         );
